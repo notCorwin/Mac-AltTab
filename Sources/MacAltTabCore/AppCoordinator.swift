@@ -147,6 +147,14 @@ public final class AppCoordinator {
                 self?.viewModel.triggerSymbol = modifier.symbol
             }
             .store(in: &cancellables)
+
+        preferences.$showThumbnails
+            .sink { [weak self] enabled in
+                if enabled {
+                    self?.thumbnailProvider.resetCaptureBlocked()
+                }
+            }
+            .store(in: &cancellables)
     }
 
     // MARK: - Action Handling

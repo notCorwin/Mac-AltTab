@@ -138,7 +138,7 @@ public struct PreferencesView: View {
                         .font(.headline)
                     Text(permissions.hasScreenRecording
                          ? "已授权，切换面板将显示实时窗口缩略图预览。"
-                         : "未授权时将使用应用图标与标题卡片；授权后可显示实时窗口缩略图。")
+                         : "未授权时将使用应用图标与标题卡片；在系统设置授权后需重新打开本应用生效。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -147,7 +147,6 @@ public struct PreferencesView: View {
 
                 if !permissions.hasScreenRecording {
                     Button("打开设置") {
-                        permissions.promptScreenRecording()
                         permissions.openScreenRecordingSettings()
                     }
                 }

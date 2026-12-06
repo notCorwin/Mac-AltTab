@@ -171,8 +171,22 @@ cat > "$CONTENTS_DIR/Info.plist" <<PLIST
 </plist>
 PLIST
 
-echo "==> Ad-hoc code signing..."
-codesign --force --deep --sign - "$APP_BUNDLE"
+echo "==> Code signing..."
+SIGN_IDENTITY="${CODESIGN_IDENTITY:-}"
+if [[ -z "$SIGN_IDENTITY" ]]; then
+    # Prefer a stable local Apple Development / Developer ID certificate so macOS TCC
+    # (Accessibility & Screen Recording) remembers permissions across rebuilds and launches.
+    SIGN_IDENTITY="$(security find-identity -v -p codesigning 2>/dev/null \
+        | awk -F'"' '/Apple Development|Developer ID Application/ { print $2; exit }')"
+fi
+
+if [[ -n "$SIGN_IDENTITY" ]]; then
+    echo "    Using signing identity: $SIGN_IDENTITY"
+    codesign --force --deep --sign "$SIGN_IDENTITY" "$APP_BUNDLE"
+else
+    echo "    No local signing certificate found; falling back to ad-hoc signature (-)"
+    codesign --force --deep --sign - "$APP_BUNDLE"
+fi
 
 echo "==> Done! App bundle created at:"
 echo "    $APP_BUNDLE"

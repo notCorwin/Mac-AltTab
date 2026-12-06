@@ -10,6 +10,8 @@ public final class ThumbnailProvider {
     private var cache: [CGWindowID: NSImage] = [:]
     private var lruOrder: [CGWindowID] = []
     private let maxCacheEntries = 48
+    /// Prevents repeated ScreenCaptureKit permission popups in the same session if macOS denies capture.
+    private var isCaptureBlocked = false
 
     public init() {}
 
@@ -27,6 +29,10 @@ public final class ThumbnailProvider {
         lruOrder.removeAll()
     }
 
+    public func resetCaptureBlocked() {
+        isCaptureBlocked = false
+    }
+
     /// Asynchronously refreshes thumbnails for the specified window IDs, calling `onThumbnail` on MainActor
     /// as each preview completes.
     public func refreshThumbnails(
@@ -35,10 +41,14 @@ public final class ThumbnailProvider {
         targetHeight: Int = 300,
         onThumbnail: @escaping @MainActor (CGWindowID, NSImage) -> Void
     ) -> Task<Void, Never> {
-        Task.detached(priority: .userInitiated) { [weak self] in
-            guard CGPreflightScreenCaptureAccess() else { return }
-            guard !windowIDs.isEmpty else { return }
+        guard !isCaptureBlocked else {
+            return Task {}
+        }
+        guard CGPreflightScreenCaptureAccess(), !windowIDs.isEmpty else {
+            return Task {}
+        }
 
+        return Task.detached(priority: .userInitiated) { [weak self] in
             let scContent: SCShareableContent
             do {
                 scContent = try await SCShareableContent.excludingDesktopWindows(
@@ -46,6 +56,10 @@ public final class ThumbnailProvider {
                     onScreenWindowsOnly: false
                 )
             } catch {
+                // Avoid triggering repeated system Screen Recording prompts on every Cmd+Tab
+                await MainActor.run { [weak self] in
+                    self?.isCaptureBlocked = true
+                }
                 return
             }
 
