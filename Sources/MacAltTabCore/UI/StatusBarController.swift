@@ -12,6 +12,7 @@ public final class StatusBarController: NSObject {
 
     public var onOpenPreferences: (() -> Void)?
     public var onShowSwitcherPreview: (() -> Void)?
+    public var onRelaunch: (() -> Void)?
     public var onQuit: (() -> Void)?
 
     private let statusHeaderItem = NSMenuItem(title: "状态：初始化中", action: nil, keyEquivalent: "")
@@ -20,6 +21,10 @@ public final class StatusBarController: NSObject {
 
     public init(preferences: AppPreferences, permissions: PermissionManager) {
         self.statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        // Stable autosaveName ensures macOS and menu bar managers (e.g. Ice / Bartender)
+        // remember the icon's pinned position across restarts.
+        self.statusItem.autosaveName = "com.local.MacAltTab.statusItem"
+        self.statusItem.isVisible = true
         self.preferences = preferences
         self.permissions = permissions
         super.init()
@@ -50,9 +55,13 @@ public final class StatusBarController: NSObject {
 
         menu.addItem(.separator())
 
-        let prefsItem = NSMenuItem(title: "设置与权限…", action: #selector(openPreferences), keyEquivalent: ",")
+        let prefsItem = NSMenuItem(title: "打开设置…", action: #selector(openPreferences), keyEquivalent: ",")
         prefsItem.target = self
         menu.addItem(prefsItem)
+
+        let relaunchItem = NSMenuItem(title: "重启 Mac AltTab", action: #selector(relaunchApp), keyEquivalent: "")
+        relaunchItem.target = self
+        menu.addItem(relaunchItem)
 
         menu.addItem(.separator())
 
@@ -128,6 +137,10 @@ public final class StatusBarController: NSObject {
 
     @objc private func openPreferences() {
         onOpenPreferences?()
+    }
+
+    @objc private func relaunchApp() {
+        onRelaunch?()
     }
 
     @objc private func quitApp() {

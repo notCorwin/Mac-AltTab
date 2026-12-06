@@ -6,10 +6,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var coordinator: AppCoordinator?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        // Prevent duplicate instances
+        // Prevent duplicate instances; if already running, bring up the existing instance's Settings window
         if let bundleID = Bundle.main.bundleIdentifier {
             let running = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
             if running.count > 1 {
+                DistributedNotificationCenter.default().postNotificationName(
+                    .macAltTabReopenSettings,
+                    object: nil,
+                    userInfo: nil,
+                    deliverImmediately: true
+                )
                 NSApp.terminate(nil)
                 return
             }

@@ -4,6 +4,10 @@ import Combine
 import CoreGraphics
 import Foundation
 
+public extension Notification.Name {
+    static let macAltTabReopenSettings = Notification.Name("com.local.MacAltTab.reopenSettings")
+}
+
 /// Top-level coordinator connecting hotkey interception, window discovery, MRU tracking,
 /// live thumbnails, floating HUD UI, and per-window focusing.
 @MainActor
@@ -25,6 +29,7 @@ public final class AppCoordinator {
     private var cachedAXElements: [CGWindowID: AXUIElement] = [:]
     private var pendingShowWorkItem: DispatchWorkItem?
     private var thumbnailTask: Task<Void, Never>?
+    private var reopenObserver: NSObjectProtocol?
     private var cancellables = Set<AnyCancellable>()
 
     public init(
@@ -58,6 +63,16 @@ public final class AppCoordinator {
         }
         permissions.startMonitoring()
 
+        reopenObserver = DistributedNotificationCenter.default().addObserver(
+            forName: .macAltTabReopenSettings,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.preferencesWindow.show()
+            }
+        }
+
         // Seed initial MRU order from current desktop z-order and warm up live thumbnails
         let initial = discovery.discover(
             includeMinimized: preferences.includeMinimized,
@@ -82,9 +97,25 @@ public final class AppCoordinator {
 
     public func stop() {
         cancelSession()
+        if let reopenObserver {
+            DistributedNotificationCenter.default().removeObserver(reopenObserver)
+            self.reopenObserver = nil
+        }
         interceptor.stop()
         observerManager.stop()
         permissions.stopMonitoring()
+    }
+
+    public func relaunch() {
+        let bundlePath = Bundle.main.bundlePath
+        stop()
+
+        let task = Process()
+        task.executableURL = URL(fileURLWithPath: "/bin/sh")
+        task.arguments = ["-c", "sleep 0.3 && open -n \"\(bundlePath)\""]
+        try? task.run()
+
+        NSApp.terminate(nil)
     }
 
     private func wireCallbacks() {
@@ -130,7 +161,20 @@ public final class AppCoordinator {
             self?.openManualSwitcher()
         }
 
+        statusBarController.onRelaunch = { [weak self] in
+            self?.relaunch()
+        }
+
         statusBarController.onQuit = { [weak self] in
+            self?.stop()
+            NSApp.terminate(nil)
+        }
+
+        preferencesWindow.onRelaunch = { [weak self] in
+            self?.relaunch()
+        }
+
+        preferencesWindow.onQuit = { [weak self] in
             self?.stop()
             NSApp.terminate(nil)
         }

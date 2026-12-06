@@ -7,6 +7,8 @@ public final class PreferencesWindowController: NSObject, NSWindowDelegate {
     private var window: NSWindow?
     private let preferences: AppPreferences
     private let permissions: PermissionManager
+    public var onRelaunch: (() -> Void)?
+    public var onQuit: (() -> Void)?
 
     public init(preferences: AppPreferences, permissions: PermissionManager) {
         self.preferences = preferences
@@ -31,7 +33,9 @@ public final class PreferencesWindowController: NSObject, NSWindowDelegate {
         } else {
             let contentView = PreferencesView(
                 preferences: preferences,
-                permissions: permissions
+                permissions: permissions,
+                onRelaunch: { [weak self] in self?.onRelaunch?() },
+                onQuit: { [weak self] in self?.onQuit?() }
             )
             let hosting = NSHostingController(rootView: contentView)
 
@@ -75,12 +79,21 @@ public final class PreferencesWindowController: NSObject, NSWindowDelegate {
 public struct PreferencesView: View {
     @ObservedObject var preferences: AppPreferences
     @ObservedObject var permissions: PermissionManager
+    var onRelaunch: (() -> Void)?
+    var onQuit: (() -> Void)?
     @State private var launchAtLogin: Bool = SMAppService.mainApp.status == .enabled
     @State private var loginItemError: String?
 
-    public init(preferences: AppPreferences, permissions: PermissionManager) {
+    public init(
+        preferences: AppPreferences,
+        permissions: PermissionManager,
+        onRelaunch: (() -> Void)? = nil,
+        onQuit: (() -> Void)? = nil
+    ) {
         self.preferences = preferences
         self.permissions = permissions
+        self.onRelaunch = onRelaunch
+        self.onQuit = onQuit
     }
 
     public var body: some View {
@@ -238,8 +251,23 @@ public struct PreferencesView: View {
                     .font(.caption)
                     .foregroundStyle(.red)
             }
+
+            HStack {
+                Text("应用控制")
+                Spacer()
+                Button("重启应用") {
+                    onRelaunch?()
+                }
+                Button("退出 Mac AltTab", role: .destructive) {
+                    onQuit?()
+                }
+            }
         } header: {
             Text("系统集成")
+        } footer: {
+            Text("Mac AltTab 常驻于顶部菜单栏（若使用 Ice / Bartender 等菜单栏管理工具，可在隐藏区找到图标并拖拽到常驻区）。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
         }
     }
 
