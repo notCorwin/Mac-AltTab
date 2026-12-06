@@ -1,0 +1,22 @@
+# SwiftPM & Xcode
+.build/
+.swiftpm/
+build/
+DerivedData/
+*.xcodeproj
+*.xcworkspace
+*.xcuserdata/
+*.moved-aside
+*.hmap
+*.ipa
+*.dSYM.zip
+*.dSYM
+
+# Packaged app bundles
+*.app/
+
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+._*

@@ -1,0 +1,39 @@
+import AppKit
+import MacAltTabCore
+
+@MainActor
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    private var coordinator: AppCoordinator?
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        // Prevent duplicate instances
+        if let bundleID = Bundle.main.bundleIdentifier {
+            let running = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
+            if running.count > 1 {
+                NSApp.terminate(nil)
+                return
+            }
+        }
+
+        // Run as a quiet menu bar utility (no Dock icon)
+        NSApp.setActivationPolicy(.accessory)
+
+        let coordinator = AppCoordinator()
+        self.coordinator = coordinator
+        coordinator.start()
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        coordinator?.preferencesWindow.show()
+        return true
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        coordinator?.stop()
+    }
+}
+
+let app = NSApplication.shared
+let delegate = AppDelegate()
+app.delegate = delegate
+app.run()
