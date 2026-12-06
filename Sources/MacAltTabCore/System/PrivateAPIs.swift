@@ -11,6 +11,9 @@ public enum PrivateAPIs {
     private typealias GetProcessForPIDFn = @convention(c) (pid_t, UnsafeMutablePointer<ProcessSerialNumber>) -> OSStatus
     private typealias SLPSSetFrontProcessWithOptionsFn = @convention(c) (UnsafeMutablePointer<ProcessSerialNumber>, CGWindowID, UInt32) -> CGError
     private typealias SLPSPostEventRecordToFn = @convention(c) (UnsafeMutablePointer<ProcessSerialNumber>, UnsafeMutablePointer<UInt8>) -> CGError
+    private typealias CGSMainConnectionIDFn = @convention(c) () -> Int32
+    private typealias CGSCopySpacesForWindowsFn = @convention(c) (Int32, Int32, CFArray) -> CFArray?
+    private typealias CGSCopyManagedDisplaySpacesFn = @convention(c) (Int32) -> CFArray?
 
     nonisolated(unsafe) private static let appServicesHandle: UnsafeMutableRawPointer? = {
         dlopen("/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices", RTLD_LAZY)
@@ -49,6 +52,71 @@ public enum PrivateAPIs {
         }
         return unsafeBitCast(sym, to: SLPSPostEventRecordToFn.self)
     }()
+
+    private static let _cgsMainConnectionID: CGSMainConnectionIDFn? = {
+        guard let handle = skyLightHandle,
+              let sym = dlsym(handle, "CGSMainConnectionID") else {
+            return nil
+        }
+        return unsafeBitCast(sym, to: CGSMainConnectionIDFn.self)
+    }()
+
+    private static let _cgsCopySpacesForWindows: CGSCopySpacesForWindowsFn? = {
+        guard let handle = skyLightHandle,
+              let sym = dlsym(handle, "CGSCopySpacesForWindows") else {
+            return nil
+        }
+        return unsafeBitCast(sym, to: CGSCopySpacesForWindowsFn.self)
+    }()
+
+    private static let _cgsCopyManagedDisplaySpaces: CGSCopyManagedDisplaySpacesFn? = {
+        guard let handle = skyLightHandle,
+              let sym = dlsym(handle, "CGSCopyManagedDisplaySpaces") else {
+            return nil
+        }
+        return unsafeBitCast(sym, to: CGSCopyManagedDisplaySpacesFn.self)
+    }()
+
+    /// Returns whether SkyLight Space inspection APIs are available on this macOS version.
+    public static var supportsSpaceInspection: Bool {
+        _cgsMainConnectionID != nil && _cgsCopySpacesForWindows != nil && _cgsCopyManagedDisplaySpaces != nil
+    }
+
+    /// Returns the Space IDs currently active across all connected displays.
+    public static func activeSpaceIDs() -> Set<UInt64> {
+        guard let mainCID = _cgsMainConnectionID,
+              let copyManaged = _cgsCopyManagedDisplaySpaces else {
+            return []
+        }
+        let cid = mainCID()
+        guard let displays = copyManaged(cid) as? [[String: Any]] else {
+            return []
+        }
+        var result = Set<UInt64>()
+        for display in displays {
+            if let current = display["Current Space"] as? [String: Any],
+               let idNum = current["id64"] as? NSNumber {
+                result.insert(idNum.uint64Value)
+            }
+        }
+        return result
+    }
+
+    /// Returns the macOS Space IDs containing the given window.
+    /// Ordered-out / closed / phantom NSWindows return an empty set.
+    public static func spaceIDs(for windowID: CGWindowID) -> Set<UInt64> {
+        guard let mainCID = _cgsMainConnectionID,
+              let copySpaces = _cgsCopySpacesForWindows else {
+            return []
+        }
+        let cid = mainCID()
+        // 0x7 == kCGSAllSpacesMask (current, other, and fullscreen spaces)
+        let array = [NSNumber(value: windowID)] as CFArray
+        guard let spaces = copySpaces(cid, 0x7, array) as? [NSNumber] else {
+            return []
+        }
+        return Set(spaces.map(\.uint64Value))
+    }
 
     /// Resolves the CGWindowID backing an AXUIElement window.
     public static func windowID(for element: AXUIElement) -> CGWindowID? {

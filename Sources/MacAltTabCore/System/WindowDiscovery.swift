@@ -88,6 +88,9 @@ public final class WindowDiscovery {
         var seenAXWindowIDs = Set<CGWindowID>()
 
         let hasAX = AXIsProcessTrusted()
+        let hasSpaceAPI = PrivateAPIs.supportsSpaceInspection
+        let activeSpaces = hasSpaceAPI ? PrivateAPIs.activeSpaceIDs() : []
+
         if hasAX {
             for app in regularApps {
                 let pid = app.processIdentifier
@@ -115,7 +118,13 @@ public final class WindowDiscovery {
                     let layer = cg?.layer ?? 0
                     let alpha = cg?.alpha ?? 1.0
                     let bounds = (axFrame.width > 1 && axFrame.height > 1) ? axFrame : (cg?.bounds ?? .zero)
-                    let isOnActiveSpace = onScreenIDs.contains(wid) || (!isMinimized && !app.isHidden && isFullscreen)
+                    let winSpaces = hasSpaceAPI ? PrivateAPIs.spaceIDs(for: wid) : []
+                    let onActiveSpace: Bool
+                    if hasSpaceAPI && !activeSpaces.isEmpty {
+                        onActiveSpace = !winSpaces.isDisjoint(with: activeSpaces)
+                    } else {
+                        onActiveSpace = onScreenIDs.contains(wid) || (!isMinimized && !app.isHidden && isFullscreen)
+                    }
 
                     let candidate = WindowFilter.Candidate(
                         windowID: wid,
@@ -129,7 +138,7 @@ public final class WindowDiscovery {
                         axSubrole: subrole,
                         isMinimized: isMinimized,
                         isHidden: app.isHidden,
-                        isOnActiveSpace: isOnActiveSpace
+                        isOnActiveSpace: onActiveSpace
                     )
 
                     guard WindowFilter.shouldInclude(
@@ -153,7 +162,7 @@ public final class WindowDiscovery {
                         frame: bounds,
                         isMinimized: isMinimized,
                         isHidden: app.isHidden,
-                        isOnActiveSpace: onScreenIDs.contains(wid),
+                        isOnActiveSpace: onActiveSpace,
                         isFullscreen: isFullscreen
                     )
 
@@ -164,7 +173,9 @@ public final class WindowDiscovery {
             }
         }
 
-        // 3. Merge off-Space windows from CGWindowList (not returned by AX on current Space)
+        // 3. Merge real off-Space windows from CGWindowList (not returned by AX on current Space).
+        //    Crucially, filter out ordered-out / closed phantom NSWindows that belong to ZERO Spaces
+        //    (e.g. cached helper/login/settings windows kept in memory by WeChat, QQ, Craft, Safari, Ghostty).
         if includeAllSpaces {
             let screenSizes = NSScreen.screens.map(\.frame.size)
             for cg in cgRecordsInOrder {
@@ -179,6 +190,25 @@ public final class WindowDiscovery {
                 // Require reasonable dimensions for off-space CG-only windows
                 guard cg.bounds.width >= 120, cg.bounds.height >= 80 else { continue }
 
+                var onActiveSpace = onScreenIDs.contains(cg.wid)
+                if hasSpaceAPI {
+                    let winSpaces = PrivateAPIs.spaceIDs(for: cg.wid)
+                    // Phantom / ordered-out NSWindows belong to no macOS Space at all -> always skip!
+                    guard !winSpaces.isEmpty else { continue }
+
+                    if !activeSpaces.isEmpty {
+                        onActiveSpace = !winSpaces.isDisjoint(with: activeSpaces)
+                        // If AX is trusted and this window is on the current active Space yet AX did not
+                        // return it, it is a hidden helper window (e.g. closed Safari sheet/pref), not a user window.
+                        if hasAX && onActiveSpace {
+                            continue
+                        }
+                    }
+                } else if hasAX && cg.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    // Fallback when Space API is unavailable: skip untitled off-screen CG-only windows
+                    continue
+                }
+
                 let candidate = WindowFilter.Candidate(
                     windowID: cg.wid,
                     pid: cg.pid,
@@ -191,7 +221,7 @@ public final class WindowDiscovery {
                     axSubrole: nil,
                     isMinimized: false,
                     isHidden: app.isHidden,
-                    isOnActiveSpace: onScreenIDs.contains(cg.wid)
+                    isOnActiveSpace: onActiveSpace
                 )
 
                 guard WindowFilter.shouldInclude(
@@ -217,7 +247,7 @@ public final class WindowDiscovery {
                     frame: cg.bounds,
                     isMinimized: false,
                     isHidden: app.isHidden,
-                    isOnActiveSpace: onScreenIDs.contains(cg.wid),
+                    isOnActiveSpace: onActiveSpace,
                     isFullscreen: isFullscreen
                 )
 
