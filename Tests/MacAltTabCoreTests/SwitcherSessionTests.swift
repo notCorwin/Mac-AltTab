@@ -121,4 +121,27 @@ struct SwitcherSessionTests {
         #expect(esc.action == .cancel)
         #expect(esc.consumeEvent == true)
     }
+
+    @Test("SwitcherLayout always centers panel deterministically inside visible screen bounds")
+    func switcherLayoutCentering() {
+        let visible = CGRect(x: 0, y: 40, width: 1512, height: 900)
+        for count in [1, 3, 6, 12, 24] {
+            let cols = SwitcherLayout.computeColumns(itemCount: count, visibleFrame: visible, cardSize: .regular)
+            let size = SwitcherLayout.panelSize(
+                itemCount: count,
+                columns: cols,
+                cardSize: .regular,
+                showThumbnails: true,
+                visibleFrame: visible
+            )
+            let frame = SwitcherLayout.centeredFrame(size: size, in: visible)
+
+            #expect(frame.minX >= visible.minX)
+            #expect(frame.maxX <= visible.maxX)
+            #expect(frame.minY >= visible.minY)
+            #expect(frame.maxY <= visible.maxY)
+            #expect(abs(frame.midX - visible.midX) <= 1.0)
+            #expect(abs(frame.midY - visible.midY) <= 1.0)
+        }
+    }
 }

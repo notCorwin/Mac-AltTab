@@ -45,19 +45,99 @@ struct VisualEffectBackground: NSViewRepresentable {
     }
 }
 
+/// Shared deterministic layout constants and sizing math used by both SwitcherView and SwitcherPanelController
+/// to guarantee the floating HUD panel is always mathematically centered without AppKit/SwiftUI resize races.
+public enum SwitcherLayout {
+    public static let spacing: CGFloat = 12
+    public static let outerPadding: CGFloat = 18
+    public static let gridInset: CGFloat = 4
+    public static let footerSpacing: CGFloat = 12
+    public static let footerHeight: CGFloat = 26
+    public static let maxVisibleRows: Int = 3
+
+    public static func cardHeight(cardSize: CardSizePreset, showThumbnails: Bool) -> CGFloat {
+        // 9pt top + 9pt bottom padding + 32pt header (+ 8pt spacing + thumbnailHeight)
+        showThumbnails ? (cardSize.thumbnailHeight + 58) : 50
+    }
+
+    public static func computeColumns(
+        itemCount: Int,
+        visibleFrame: CGRect,
+        cardSize: CardSizePreset
+    ) -> Int {
+        let maxUsableWidth = visibleFrame.width * 0.88 - (outerPadding * 2 + gridInset)
+        let slotWidth = cardSize.cardWidth + spacing
+        let maxCols = max(1, min(6, Int(floor((maxUsableWidth + spacing) / slotWidth))))
+        return max(1, min(maxCols, max(1, itemCount)))
+    }
+
+    public static func gridHeight(
+        itemCount: Int,
+        columns: Int,
+        cardSize: CardSizePreset,
+        showThumbnails: Bool
+    ) -> CGFloat {
+        let cols = max(1, min(columns, max(1, itemCount)))
+        let rows = min(maxVisibleRows, max(1, Int(ceil(Double(itemCount) / Double(cols)))))
+        let cardH = cardHeight(cardSize: cardSize, showThumbnails: showThumbnails)
+        return CGFloat(rows) * cardH + CGFloat(max(0, rows - 1)) * spacing + gridInset
+    }
+
+    public static func panelSize(
+        itemCount: Int,
+        columns: Int,
+        cardSize: CardSizePreset,
+        showThumbnails: Bool,
+        visibleFrame: CGRect
+    ) -> CGSize {
+        guard itemCount > 0 else {
+            return CGSize(width: 296, height: 146)
+        }
+
+        let cols = max(1, min(columns, itemCount))
+        let contentGridWidth = CGFloat(cols) * cardSize.cardWidth
+            + CGFloat(max(0, cols - 1)) * spacing
+            + gridInset
+        let contentGridHeight = gridHeight(
+            itemCount: itemCount,
+            columns: cols,
+            cardSize: cardSize,
+            showThumbnails: showThumbnails
+        )
+
+        let rawWidth = max(contentGridWidth + outerPadding * 2, 320)
+        let rawHeight = contentGridHeight + footerSpacing + footerHeight + outerPadding * 2
+
+        let clampedWidth = min(rawWidth, visibleFrame.width * 0.92)
+        let clampedHeight = min(rawHeight, visibleFrame.height * 0.86)
+        return CGSize(width: ceil(clampedWidth), height: ceil(clampedHeight))
+    }
+
+    public static func centeredFrame(
+        size: CGSize,
+        in visibleFrame: CGRect
+    ) -> CGRect {
+        let width = min(size.width, visibleFrame.width)
+        let height = min(size.height, visibleFrame.height)
+        let x = round(visibleFrame.midX - width / 2)
+        let y = round(visibleFrame.midY - height / 2)
+        return CGRect(x: x, y: y, width: round(width), height: round(height))
+    }
+}
+
 /// Windows Alt+Tab inspired floating window switcher grid.
 public struct SwitcherView: View {
     @ObservedObject var viewModel: SwitcherViewModel
 
-    private let spacing: CGFloat = 12
-    private let outerPadding: CGFloat = 18
+    private let spacing: CGFloat = SwitcherLayout.spacing
+    private let outerPadding: CGFloat = SwitcherLayout.outerPadding
 
     public init(viewModel: SwitcherViewModel) {
         self.viewModel = viewModel
     }
 
     public var body: some View {
-        VStack(spacing: 12) {
+        VStack(spacing: SwitcherLayout.footerSpacing) {
             if viewModel.items.isEmpty {
                 emptyState
             } else {
@@ -66,6 +146,7 @@ public struct SwitcherView: View {
             }
         }
         .padding(outerPadding)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(
             VisualEffectBackground(material: .hudWindow, blendingMode: .behindWindow)
                 .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
@@ -74,8 +155,6 @@ public struct SwitcherView: View {
             RoundedRectangle(cornerRadius: 18, style: .continuous)
                 .strokeBorder(Color.white.opacity(0.18), lineWidth: 1)
         )
-        .shadow(color: Color.black.opacity(0.42), radius: 28, x: 0, y: 12)
-        .fixedSize()
     }
 
     private var gridColumns: [GridItem] {
@@ -88,7 +167,7 @@ public struct SwitcherView: View {
 
     private var windowGrid: some View {
         ScrollViewReader { proxy in
-            ScrollView(.vertical, showsIndicators: viewModel.items.count > viewModel.columns * 3) {
+            ScrollView(.vertical, showsIndicators: viewModel.items.count > viewModel.columns * SwitcherLayout.maxVisibleRows) {
                 LazyVGrid(columns: gridColumns, spacing: spacing) {
                     ForEach(Array(viewModel.items.enumerated()), id: \.element.id) { index, item in
                         WindowCardView(
@@ -123,19 +202,29 @@ public struct SwitcherView: View {
     }
 
     private var maxGridHeight: CGFloat {
-        let rows = min(3, max(1, Int(ceil(Double(viewModel.items.count) / Double(max(1, viewModel.columns))))))
-        let cardHeight = viewModel.showThumbnails ? (viewModel.cardSize.thumbnailHeight + 52) : 64
-        return CGFloat(rows) * cardHeight + CGFloat(max(0, rows - 1)) * spacing + 8
+        SwitcherLayout.gridHeight(
+            itemCount: viewModel.items.count,
+            columns: viewModel.columns,
+            cardSize: viewModel.cardSize,
+            showThumbnails: viewModel.showThumbnails
+        )
+    }
+
+    private var showFullHints: Bool {
+        let cols = max(1, min(viewModel.columns, max(1, viewModel.items.count)))
+        let estWidth = CGFloat(cols) * viewModel.cardSize.cardWidth + CGFloat(max(0, cols - 1)) * spacing
+        return estWidth >= 560
     }
 
     private var footerBar: some View {
-        HStack(spacing: 14) {
+        HStack(spacing: 12) {
             if viewModel.items.indices.contains(viewModel.selectedIndex) {
                 let current = viewModel.items[viewModel.selectedIndex].info
                 HStack(spacing: 6) {
                     Text(current.appName)
                         .font(.system(size: 11.5, weight: .semibold))
                         .foregroundStyle(.primary)
+                        .lineLimit(1)
                     if let sub = current.subtitle, !sub.isEmpty {
                         Text("—")
                             .font(.system(size: 11))
@@ -150,16 +239,25 @@ public struct SwitcherView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
 
-            HStack(spacing: 10) {
-                shortcutHint("Tab", "切换")
-                shortcutHint("⇧Tab", "反向")
-                shortcutHint("\(viewModel.triggerSymbol)W", "关闭")
-                shortcutHint("\(viewModel.triggerSymbol)M", "最小化")
-                shortcutHint("Esc", "取消")
+            if showFullHints {
+                HStack(spacing: 10) {
+                    shortcutHint("Tab", "切换")
+                    shortcutHint("⇧Tab", "反向")
+                    shortcutHint("\(viewModel.triggerSymbol)W", "关闭")
+                    shortcutHint("\(viewModel.triggerSymbol)M", "最小化")
+                    shortcutHint("Esc", "取消")
+                }
+                .fixedSize()
+            } else {
+                HStack(spacing: 8) {
+                    shortcutHint("Tab", "切换")
+                    shortcutHint("Esc", "取消")
+                }
+                .fixedSize()
             }
         }
+        .frame(height: SwitcherLayout.footerHeight)
         .padding(.horizontal, 4)
-        .padding(.top, 2)
     }
 
     private func shortcutHint(_ key: String, _ label: String) -> some View {
@@ -238,6 +336,7 @@ private struct WindowCardView: View {
                     .help("关闭窗口")
                 }
             }
+            .frame(height: 32)
 
             // Live Thumbnail or Fallback Card
             if showThumbnail {

@@ -18,6 +18,9 @@ public final class SwitcherPanelController {
     public init(viewModel: SwitcherViewModel) {
         self.viewModel = viewModel
         self.hostingView = NSHostingView(rootView: SwitcherView(viewModel: viewModel))
+        // Disable automatic AppKit window resizing from NSHostingView intrinsicContentSize,
+        // which otherwise expands the panel down-right from its top-left corner after SwiftUI updates.
+        self.hostingView.sizingOptions = []
 
         let panel = NSPanel(
             contentRect: NSRect(x: 0, y: 0, width: 420, height: 200),
@@ -29,7 +32,7 @@ public final class SwitcherPanelController {
         panel.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.assistiveTechHighWindow)))
         panel.backgroundColor = .clear
         panel.isOpaque = false
-        panel.hasShadow = false // Shadow drawn cleanly by SwiftUI card
+        panel.hasShadow = true
         panel.hidesOnDeactivate = false
         panel.ignoresMouseEvents = false
         panel.isMovable = false
@@ -51,28 +54,30 @@ public final class SwitcherPanelController {
         cardSize: CardSizePreset
     ) -> Int {
         let screen = targetScreen(for: screenTarget)
-        let maxUsableWidth = screen.visibleFrame.width * 0.86 - 40
-        let slotWidth = cardSize.cardWidth + 12
-        let maxCols = max(1, min(6, Int(floor(maxUsableWidth / slotWidth))))
-        return max(1, min(maxCols, max(1, itemCount)))
+        return SwitcherLayout.computeColumns(
+            itemCount: itemCount,
+            visibleFrame: screen.visibleFrame,
+            cardSize: cardSize
+        )
     }
 
     public func show(on target: SwitcherScreenTarget) {
         let screen = targetScreen(for: target)
-        hostingView.layoutSubtreeIfNeeded()
-        let fittingSize = hostingView.fittingSize
-
         let visible = screen.visibleFrame
-        let clampedWidth = min(fittingSize.width, visible.width * 0.92)
-        let clampedHeight = min(fittingSize.height, visible.height * 0.86)
 
-        let originX = visible.midX - clampedWidth / 2
-        let originY = visible.midY - clampedHeight / 2
-
-        panel.setFrame(
-            NSRect(x: originX, y: originY, width: clampedWidth, height: clampedHeight),
-            display: true
+        let size = SwitcherLayout.panelSize(
+            itemCount: viewModel.items.count,
+            columns: viewModel.columns,
+            cardSize: viewModel.cardSize,
+            showThumbnails: viewModel.showThumbnails,
+            visibleFrame: visible
         )
+        let frame = SwitcherLayout.centeredFrame(size: size, in: visible)
+
+        panel.setFrame(frame, display: true)
+        hostingView.frame = NSRect(origin: .zero, size: frame.size)
+        hostingView.layoutSubtreeIfNeeded()
+        panel.invalidateShadow()
         panel.orderFrontRegardless()
         installOutsideClickMonitor()
     }
