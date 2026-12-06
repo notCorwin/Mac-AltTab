@@ -3,15 +3,87 @@ import CoreGraphics
 import Foundation
 import ScreenCaptureKit
 
+/// Fast heuristic to detect blank/purged GPU placeholder frames (e.g. solid gray/black or transparent
+/// captures returned by WindowServer for off-stage/occluded WebKit/Metal windows).
+public enum ThumbnailQuality {
+    /// Returns `true` if the image appears to be completely transparent or a flat single-color placeholder
+    /// with virtually no visual detail.
+    public static func isLikelyBlankPlaceholder(_ cgImage: CGImage) -> Bool {
+        let sampleSize = 16
+        let bytesPerRow = sampleSize * 4
+        var pixels = [UInt8](repeating: 0, count: sampleSize * bytesPerRow)
+
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+
+        guard let ctx = CGContext(
+            data: &pixels,
+            width: sampleSize,
+            height: sampleSize,
+            bitsPerComponent: 8,
+            bytesPerRow: bytesPerRow,
+            space: colorSpace,
+            bitmapInfo: bitmapInfo
+        ) else {
+            return false
+        }
+
+        ctx.interpolationQuality = .low
+        ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: sampleSize, height: sampleSize))
+
+        let totalPixels = sampleSize * sampleSize
+        var opaqueCount = 0
+        var refR: Int = -1
+        var refG: Int = -1
+        var refB: Int = -1
+        var variedCount = 0
+
+        for i in 0..<totalPixels {
+            let offset = i * 4
+            let a = pixels[offset + 3]
+            // Ignore transparent corner/border pixels (e.g. macOS window rounded corners)
+            guard a >= 200 else { continue }
+
+            opaqueCount += 1
+            let r = Int(pixels[offset])
+            let g = Int(pixels[offset + 1])
+            let b = Int(pixels[offset + 2])
+
+            if refR < 0 {
+                refR = r
+                refG = g
+                refB = b
+                continue
+            }
+
+            if abs(r - refR) > 5 || abs(g - refG) > 5 || abs(b - refB) > 5 {
+                variedCount += 1
+                if variedCount >= 4 {
+                    return false
+                }
+            }
+        }
+
+        // Completely transparent or fewer than 4 opaque pixels -> blank
+        if opaqueCount < max(4, totalPixels / 20) {
+            return true
+        }
+
+        // Fewer than 4 varied pixels across all opaque samples -> flat solid-color placeholder
+        return variedCount < 4
+    }
+}
+
 /// Captures and caches live window preview thumbnails using ScreenCaptureKit (macOS 14+).
-/// Never triggers permission prompts automatically; gracefully returns nil when Screen Recording isn't granted.
+/// Uses parallel bounded capture, blank-placeholder protection, and proactive caching of active windows.
 @MainActor
 public final class ThumbnailProvider {
     private var cache: [CGWindowID: NSImage] = [:]
     private var lruOrder: [CGWindowID] = []
-    private let maxCacheEntries = 48
+    private let maxCacheEntries = 64
     /// Prevents repeated ScreenCaptureKit permission popups in the same session if macOS denies capture.
     private var isCaptureBlocked = false
+    private var proactiveTask: Task<Void, Never>?
 
     public init() {}
 
@@ -33,22 +105,78 @@ public final class ThumbnailProvider {
         isCaptureBlocked = false
     }
 
-    /// Asynchronously refreshes thumbnails for the specified window IDs, calling `onThumbnail` on MainActor
-    /// as each preview completes.
+    /// Proactively captures a single active on-screen window (debounced) so its live snapshot
+    /// is already cached before Stage Manager / another Space occludes it.
+    public func scheduleProactiveCapture(
+        for windowID: CGWindowID,
+        delayMs: Int = 260
+    ) {
+        guard !isCaptureBlocked, CGPreflightScreenCaptureAccess(), windowID != kCGNullWindowID else {
+            return
+        }
+
+        proactiveTask?.cancel()
+        proactiveTask = Task { [weak self] in
+            if delayMs > 0 {
+                try? await Task.sleep(for: .milliseconds(delayMs))
+            }
+            guard !Task.isCancelled, let self else { return }
+            await self.captureBatch(
+                windowIDs: [windowID],
+                targetWidth: 480,
+                targetHeight: 300,
+                onThumbnail: nil
+            )
+        }
+    }
+
+    /// Warms the cache in the background for a set of windows (e.g., on app launch).
+    public func warmUp(windowIDs: [CGWindowID]) {
+        guard !isCaptureBlocked, CGPreflightScreenCaptureAccess(), !windowIDs.isEmpty else {
+            return
+        }
+        Task { [weak self] in
+            await self?.captureBatch(
+                windowIDs: windowIDs,
+                targetWidth: 480,
+                targetHeight: 300,
+                onThumbnail: nil
+            )
+        }
+    }
+
+    /// Asynchronously refreshes thumbnails for the specified window IDs in parallel (bounded concurrency),
+    /// prioritizing on-screen and uncached windows first, and calling `onThumbnail` on MainActor as each completes.
     public func refreshThumbnails(
         for windowIDs: [CGWindowID],
         targetWidth: Int = 480,
         targetHeight: Int = 300,
         onThumbnail: @escaping @MainActor (CGWindowID, NSImage) -> Void
     ) -> Task<Void, Never> {
-        guard !isCaptureBlocked else {
-            return Task {}
-        }
-        guard CGPreflightScreenCaptureAccess(), !windowIDs.isEmpty else {
+        guard !isCaptureBlocked, CGPreflightScreenCaptureAccess(), !windowIDs.isEmpty else {
             return Task {}
         }
 
-        return Task.detached(priority: .userInitiated) { [weak self] in
+        return Task { [weak self] in
+            await self?.captureBatch(
+                windowIDs: windowIDs,
+                targetWidth: targetWidth,
+                targetHeight: targetHeight,
+                onThumbnail: onThumbnail
+            )
+        }
+    }
+
+    private func captureBatch(
+        windowIDs: [CGWindowID],
+        targetWidth: Int,
+        targetHeight: Int,
+        onThumbnail: (@MainActor (CGWindowID, NSImage) -> Void)?
+    ) async {
+        let alreadyCachedIDs = Set(cache.keys)
+        let maxConcurrency = 4
+
+        let results = await Task.detached(priority: .userInitiated) { [weak self] () -> Bool in
             let scContent: SCShareableContent
             do {
                 scContent = try await SCShareableContent.excludingDesktopWindows(
@@ -56,58 +184,125 @@ public final class ThumbnailProvider {
                     onScreenWindowsOnly: false
                 )
             } catch {
-                // Avoid triggering repeated system Screen Recording prompts on every Cmd+Tab
-                await MainActor.run { [weak self] in
-                    self?.isCaptureBlocked = true
-                }
-                return
+                return false
             }
 
-            if Task.isCancelled { return }
+            if Task.isCancelled { return true }
 
             let scByID = Dictionary(
                 uniqueKeysWithValues: scContent.windows.map { ($0.windowID, $0) }
             )
 
-            for wid in windowIDs {
-                if Task.isCancelled { return }
-                guard let scWindow = scByID[wid] else { continue }
-                guard scWindow.frame.width >= 50, scWindow.frame.height >= 50 else { continue }
-
-                let filter = SCContentFilter(desktopIndependentWindow: scWindow)
-                let config = SCStreamConfiguration()
-
-                let aspect = scWindow.frame.width / max(1, scWindow.frame.height)
-                let boxAspect = Double(targetWidth) / Double(targetHeight)
-                if aspect >= boxAspect {
-                    config.width = targetWidth
-                    config.height = max(1, Int(Double(targetWidth) / aspect))
-                } else {
-                    config.height = targetHeight
-                    config.width = max(1, Int(Double(targetHeight) * aspect))
+            // Prioritize: 1) on-screen windows (always fast & live), 2) uncached windows, 3) cached off-screen windows
+            let prioritized: [SCWindow] = windowIDs
+                .compactMap { scByID[$0] }
+                .filter { $0.frame.width >= 50 && $0.frame.height >= 50 }
+                .sorted { lhs, rhs in
+                    if lhs.isOnScreen != rhs.isOnScreen {
+                        return lhs.isOnScreen
+                    }
+                    let lhsCached = alreadyCachedIDs.contains(lhs.windowID)
+                    let rhsCached = alreadyCachedIDs.contains(rhs.windowID)
+                    if lhsCached != rhsCached {
+                        return !lhsCached
+                    }
+                    return false
                 }
-                config.scalesToFit = true
-                config.showsCursor = false
 
-                do {
-                    let cgImage = try await SCScreenshotManager.captureImage(
-                        contentFilter: filter,
-                        configuration: config
-                    )
-                    if Task.isCancelled { return }
+            guard !prioritized.isEmpty else { return true }
+
+            let jobs: [CaptureJob] = prioritized.map { scWindow in
+                let filter = SCContentFilter(desktopIndependentWindow: scWindow)
+                let config = Self.makeConfig(
+                    windowFrame: scWindow.frame,
+                    targetWidth: targetWidth,
+                    targetHeight: targetHeight
+                )
+                return CaptureJob(windowID: scWindow.windowID, filter: filter, config: config)
+            }
+
+            await withTaskGroup(of: (CGWindowID, CGImage?)?.self) { group in
+                var nextIndex = 0
+
+                func enqueueNext() {
+                    guard nextIndex < jobs.count, !Task.isCancelled else { return }
+                    let job = jobs[nextIndex]
+                    nextIndex += 1
+
+                    group.addTask {
+                        if Task.isCancelled { return nil }
+                        let cgImage = try? await SCScreenshotManager.captureImage(
+                            contentFilter: job.filter,
+                            configuration: job.config
+                        )
+                        return (job.windowID, cgImage)
+                    }
+                }
+
+                for _ in 0..<min(maxConcurrency, jobs.count) {
+                    enqueueNext()
+                }
+
+                for await outcome in group {
+                    enqueueNext()
+                    guard !Task.isCancelled,
+                          let (wid, cgImage) = outcome,
+                          let cgImage else {
+                        continue
+                    }
+
+                    // Reject purged blank/solid-color placeholders so we never overwrite a good
+                    // cached thumbnail or display an empty gray box.
+                    if ThumbnailQuality.isLikelyBlankPlaceholder(cgImage) {
+                        continue
+                    }
+
                     await MainActor.run { [weak self] in
                         let image = NSImage(
                             cgImage: cgImage,
                             size: NSSize(width: cgImage.width, height: cgImage.height)
                         )
                         self?.store(image, for: wid)
-                        onThumbnail(wid, image)
+                        onThumbnail?(wid, image)
                     }
-                } catch {
-                    continue
                 }
             }
+
+            return true
+        }.value
+
+        if !results {
+            // Avoid triggering repeated system Screen Recording prompts on every Cmd+Tab
+            isCaptureBlocked = true
         }
+    }
+
+    private struct CaptureJob: @unchecked Sendable {
+        let windowID: CGWindowID
+        let filter: SCContentFilter
+        let config: SCStreamConfiguration
+    }
+
+    private nonisolated static func makeConfig(
+        windowFrame: CGRect,
+        targetWidth: Int,
+        targetHeight: Int
+    ) -> SCStreamConfiguration {
+        let config = SCStreamConfiguration()
+        let aspect = windowFrame.width / max(1, windowFrame.height)
+        let boxAspect = Double(targetWidth) / Double(targetHeight)
+        if aspect >= boxAspect {
+            config.width = targetWidth
+            config.height = max(1, Int(Double(targetWidth) / aspect))
+        } else {
+            config.height = targetHeight
+            config.width = max(1, Int(Double(targetHeight) * aspect))
+        }
+        config.scalesToFit = true
+        config.showsCursor = false
+        config.ignoreShadowsSingleWindow = true
+        config.captureResolution = .nominal
+        return config
     }
 
     private func store(_ image: NSImage, for windowID: CGWindowID) {

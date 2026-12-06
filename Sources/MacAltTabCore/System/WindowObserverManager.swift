@@ -15,6 +15,9 @@ public final class WindowObserverManager {
     private var workspaceTokens: [NSObjectProtocol] = []
     private var isStarted = false
 
+    /// Called whenever a regular window becomes focused so subscribers can proactively snapshot it.
+    public var onWindowFocused: ((CGWindowID) -> Void)?
+
     public init(mruTracker: MRUTracker, discovery: WindowDiscovery) {
         self.mruTracker = mruTracker
         self.discovery = discovery
@@ -113,6 +116,7 @@ public final class WindowObserverManager {
         }
         if let wid = discovery.focusedWindowID(for: pid) {
             mruTracker.recordFocus(windowID: wid)
+            onWindowFocused?(wid)
         }
     }
 
@@ -166,8 +170,10 @@ public final class WindowObserverManager {
         if notification == kAXFocusedWindowChangedNotification || notification == kAXMainWindowChangedNotification {
             if let wid = windowID {
                 mruTracker.recordFocus(windowID: wid)
+                onWindowFocused?(wid)
             } else if let current = discovery.currentFocusedWindowID() {
                 mruTracker.recordFocus(windowID: current)
+                onWindowFocused?(current)
             }
         } else if notification == kAXUIElementDestroyedNotification {
             if let wid = windowID {

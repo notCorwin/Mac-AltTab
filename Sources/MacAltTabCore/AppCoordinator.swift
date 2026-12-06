@@ -58,16 +58,19 @@ public final class AppCoordinator {
         }
         permissions.startMonitoring()
 
-        // Seed initial MRU order from current desktop z-order
+        // Seed initial MRU order from current desktop z-order and warm up live thumbnails
         let initial = discovery.discover(
             includeMinimized: preferences.includeMinimized,
             includeAllSpaces: preferences.includeAllSpaces
         )
-        _ = mruTracker.sort(
+        let seeded = mruTracker.sort(
             windows: initial.windows,
             minimizedAtEnd: preferences.minimizedAtEnd,
             activeWindowID: initial.activeWindowID
         )
+        if preferences.showThumbnails {
+            thumbnailProvider.warmUp(windowIDs: seeded.map(\.id))
+        }
 
         if permissions.hasAccessibility {
             _ = interceptor.start()
@@ -87,6 +90,11 @@ public final class AppCoordinator {
     private func wireCallbacks() {
         interceptor.onAction = { [weak self] action in
             self?.handleHotkeyAction(action)
+        }
+
+        observerManager.onWindowFocused = { [weak self] wid in
+            guard let self, self.preferences.showThumbnails, !self.session.isActive else { return }
+            self.thumbnailProvider.scheduleProactiveCapture(for: wid)
         }
 
         viewModel.onSelectIndex = { [weak self] index in
@@ -290,6 +298,10 @@ public final class AppCoordinator {
 
         mruTracker.recordFocus(windowID: target.id)
         focusController.focus(window: target, axElement: axElement)
+
+        if preferences.showThumbnails {
+            thumbnailProvider.scheduleProactiveCapture(for: target.id, delayMs: 320)
+        }
     }
 
     private func cancelSession() {
