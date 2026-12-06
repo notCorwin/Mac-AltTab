@@ -345,11 +345,15 @@ private struct WindowCardView: View {
                         .fill(Color.black.opacity(0.24))
 
                     if let thumb = item.thumbnail {
-                        Image(nsImage: thumb)
-                            .resizable()
-                            .aspectRatio(contentMode: .fit)
-                            .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
-                            .padding(3)
+                        GeometryReader { geo in
+                            Image(nsImage: thumb)
+                                .resizable()
+                                .interpolation(.high)
+                                .aspectRatio(contentMode: .fill)
+                                .frame(width: geo.size.width, height: geo.size.height, alignment: .top)
+                                .clipped()
+                        }
+                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                     } else {
                         VStack(spacing: 6) {
                             Image(nsImage: item.appIcon)

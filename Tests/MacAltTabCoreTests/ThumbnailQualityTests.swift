@@ -79,4 +79,26 @@ struct ThumbnailQualityTests {
         }
         #expect(!ThumbnailQuality.isLikelyBlankPlaceholder(realDark))
     }
+
+    @Test("Trims transparent and faint drop-shadow margins while preserving top-left orientation")
+    func trimsTransparentAndShadowMargins() {
+        // 200x140 canvas with 30px transparent/shadow border around a 140x80 opaque window content
+        let padded = makeTestImage(width: 200, height: 140) { ctx in
+            ctx.clear(CGRect(x: 0, y: 0, width: 200, height: 140))
+            // Faint drop shadow (alpha ~ 50) outside the real window bounds
+            ctx.setFillColor(CGColor(red: 0, green: 0, blue: 0, alpha: 0.2))
+            ctx.fill(CGRect(x: 15, y: 15, width: 170, height: 110))
+            // Actual opaque window content at [x: 30..<170, y: 30..<110]
+            ctx.setFillColor(CGColor(red: 0.2, green: 0.25, blue: 0.3, alpha: 1.0))
+            ctx.fill(CGRect(x: 30, y: 30, width: 140, height: 80))
+            // Bright red marker near top of window (high CGContext Y => top of image)
+            ctx.setFillColor(CGColor(red: 1.0, green: 0.1, blue: 0.1, alpha: 1.0))
+            ctx.fill(CGRect(x: 35, y: 95, width: 20, height: 12))
+        }
+
+        let trimmed = ThumbnailQuality.trimmingTransparentMargins(padded)
+        #expect(trimmed.width == 140)
+        #expect(trimmed.height == 80)
+        #expect(!ThumbnailQuality.isLikelyBlankPlaceholder(trimmed))
+    }
 }

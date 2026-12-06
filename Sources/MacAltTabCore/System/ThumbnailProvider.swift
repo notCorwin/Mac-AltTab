@@ -72,6 +72,73 @@ public enum ThumbnailQuality {
         // Fewer than 4 varied pixels across all opaque samples -> flat solid-color placeholder
         return variedCount < 4
     }
+
+    /// Crops away transparent margins and translucent macOS drop-shadow padding around a captured window image,
+    /// returning the tight opaque window content so thumbnails always fill their card cleanly.
+    public static func trimmingTransparentMargins(
+        _ cgImage: CGImage,
+        alphaThreshold: UInt8 = 180
+    ) -> CGImage {
+        let width = cgImage.width
+        let height = cgImage.height
+        guard width >= 16, height >= 16 else { return cgImage }
+
+        let bytesPerRow = width * 4
+        var pixels = [UInt8](repeating: 0, count: height * bytesPerRow)
+
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+
+        guard let ctx = CGContext(
+            data: &pixels,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: bytesPerRow,
+            space: colorSpace,
+            bitmapInfo: bitmapInfo
+        ) else {
+            return cgImage
+        }
+
+        ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
+
+        // Scan bounds (memory buffer row 0 is top of image, matching CGImage.cropping coordinates)
+        var minY = height
+        var maxY = -1
+        var minX = width
+        var maxX = -1
+
+        for y in 0..<height {
+            let rowOffset = y * bytesPerRow
+            var rowHasOpaque = false
+            for x in 0..<width {
+                if pixels[rowOffset + x * 4 + 3] >= alphaThreshold {
+                    rowHasOpaque = true
+                    if x < minX { minX = x }
+                    if x > maxX { maxX = x }
+                }
+            }
+            if rowHasOpaque {
+                if y < minY { minY = y }
+                if y > maxY { maxY = y }
+            }
+        }
+
+        guard minX <= maxX, minY <= maxY else { return cgImage }
+
+        let cropWidth = maxX - minX + 1
+        let cropHeight = maxY - minY + 1
+
+        // Only crop if we actually trimmed meaningful margin and retained a valid image
+        guard cropWidth >= 16, cropHeight >= 16 else { return cgImage }
+        if minX == 0 && minY == 0 && cropWidth == width && cropHeight == height {
+            return cgImage
+        }
+
+        let cropRect = CGRect(x: minX, y: minY, width: cropWidth, height: cropHeight)
+        return cgImage.cropping(to: cropRect) ?? cgImage
+    }
 }
 
 /// Captures and caches live window preview thumbnails using ScreenCaptureKit (macOS 14+).
@@ -123,8 +190,8 @@ public final class ThumbnailProvider {
             guard !Task.isCancelled, let self else { return }
             await self.captureBatch(
                 windowIDs: [windowID],
-                targetWidth: 480,
-                targetHeight: 300,
+                targetWidth: 640,
+                targetHeight: 400,
                 onThumbnail: nil
             )
         }
@@ -138,8 +205,8 @@ public final class ThumbnailProvider {
         Task { [weak self] in
             await self?.captureBatch(
                 windowIDs: windowIDs,
-                targetWidth: 480,
-                targetHeight: 300,
+                targetWidth: 640,
+                targetHeight: 400,
                 onThumbnail: nil
             )
         }
@@ -149,8 +216,8 @@ public final class ThumbnailProvider {
     /// prioritizing on-screen and uncached windows first, and calling `onThumbnail` on MainActor as each completes.
     public func refreshThumbnails(
         for windowIDs: [CGWindowID],
-        targetWidth: Int = 480,
-        targetHeight: Int = 300,
+        targetWidth: Int = 640,
+        targetHeight: Int = 400,
         onThumbnail: @escaping @MainActor (CGWindowID, NSImage) -> Void
     ) -> Task<Void, Never> {
         guard !isCaptureBlocked, CGPreflightScreenCaptureAccess(), !windowIDs.isEmpty else {
@@ -251,16 +318,19 @@ public final class ThumbnailProvider {
                         continue
                     }
 
+                    // Trim any invisible WindowServer/Stage Manager shadow or transparent padding first
+                    let trimmed = ThumbnailQuality.trimmingTransparentMargins(cgImage)
+
                     // Reject purged blank/solid-color placeholders so we never overwrite a good
                     // cached thumbnail or display an empty gray box.
-                    if ThumbnailQuality.isLikelyBlankPlaceholder(cgImage) {
+                    if ThumbnailQuality.isLikelyBlankPlaceholder(trimmed) {
                         continue
                     }
 
                     await MainActor.run { [weak self] in
                         let image = NSImage(
-                            cgImage: cgImage,
-                            size: NSSize(width: cgImage.width, height: cgImage.height)
+                            cgImage: trimmed,
+                            size: NSSize(width: trimmed.width, height: trimmed.height)
                         )
                         self?.store(image, for: wid)
                         onThumbnail?(wid, image)
@@ -301,7 +371,7 @@ public final class ThumbnailProvider {
         config.scalesToFit = true
         config.showsCursor = false
         config.ignoreShadowsSingleWindow = true
-        config.captureResolution = .nominal
+        config.captureResolution = .best
         return config
     }
 
