@@ -128,25 +128,14 @@ public final class AppCoordinator {
             self.thumbnailProvider.scheduleProactiveCapture(for: wid)
         }
 
-        viewModel.onSelectIndex = { [weak self] index in
-            guard let self, self.session.isActive else { return }
-            if self.session.select(index: index) != nil {
-                self.viewModel.selectedIndex = self.session.selectedIndex
-            }
-        }
-
         viewModel.onCommitIndex = { [weak self] index in
             guard let self, self.session.isActive else { return }
-            _ = self.session.select(index: index)
+            guard self.session.select(index: index) != nil else { return }
             self.commitSession()
         }
 
         viewModel.onCloseIndex = { [weak self] index in
-            guard let self, self.session.isActive else { return }
-            if self.session.select(index: index) != nil {
-                self.viewModel.selectedIndex = self.session.selectedIndex
-                self.closeSelectedWindow()
-            }
+            self?.closeWindow(at: index)
         }
 
         panelController.onOutsideClick = { [weak self] in
@@ -219,6 +208,7 @@ public final class AppCoordinator {
             } else {
                 _ = session.cycle(direction)
                 viewModel.selectedIndex = session.selectedIndex
+                panelController.suppressPointerHover()
                 showPanelImmediatelyIfNeeded()
             }
 
@@ -226,6 +216,7 @@ public final class AppCoordinator {
             guard session.isActive else { return }
             _ = session.navigate(navDir, columns: viewModel.columns)
             viewModel.selectedIndex = session.selectedIndex
+            panelController.suppressPointerHover()
             showPanelImmediatelyIfNeeded()
 
         case .commit:
@@ -291,6 +282,7 @@ public final class AppCoordinator {
 
         viewModel.items = items
         viewModel.selectedIndex = session.selectedIndex
+        viewModel.clearHoverState()
         viewModel.columns = columns
         viewModel.cardSize = preferences.cardSize
         viewModel.showThumbnails = preferences.showThumbnails
@@ -360,7 +352,12 @@ public final class AppCoordinator {
     }
 
     private func closeSelectedWindow() {
-        guard let target = session.selectedWindow else { return }
+        closeWindow(at: session.selectedIndex)
+    }
+
+    private func closeWindow(at index: Int) {
+        guard session.isActive, session.windows.indices.contains(index) else { return }
+        let target = session.windows[index]
         if focusController.close(window: target, axElement: cachedAXElements[target.id]) {
             mruTracker.remove(windowID: target.id)
             thumbnailProvider.invalidate(windowID: target.id)

@@ -144,4 +144,56 @@ struct SwitcherSessionTests {
             #expect(abs(frame.midY - visible.midY) <= 1.0)
         }
     }
+
+    @Test("PointerHoverGate suppresses hover during keyboard selection until pointer intentionally moves")
+    func pointerHoverGateBehavior() {
+        var gate = PointerHoverGate(activationDistance: 2.0)
+        #expect(!gate.isHoverActive)
+
+        // Panel opens or keyboard selects while pointer rests at (100, 100)
+        gate.suppress(at: CGPoint(x: 100, y: 100))
+        #expect(!gate.isHoverActive)
+
+        // Sub-threshold sensor jitter keeps hover suppressed
+        let jitterActive = gate.recordPointerMove(to: CGPoint(x: 101, y: 101))
+        #expect(!jitterActive)
+        #expect(!gate.isHoverActive)
+
+        // Intentional pointer movement activates hover feedback
+        let movedActive = gate.recordPointerMove(to: CGPoint(x: 103, y: 100))
+        #expect(movedActive)
+        #expect(gate.isHoverActive)
+
+        // Subsequent keyboard navigation suppresses hover again from new cursor position
+        gate.suppress(at: CGPoint(x: 103, y: 100))
+        #expect(!gate.isHoverActive)
+        let afterKeyJitter = gate.recordPointerMove(to: CGPoint(x: 103.5, y: 100.5))
+        #expect(!afterKeyJitter)
+
+        gate.reset()
+        #expect(!gate.isHoverActive)
+    }
+
+    @Test("Hover updates on SwitcherViewModel never alter keyboard selection")
+    @MainActor
+    func hoverDoesNotChangeSelection() {
+        let vm = SwitcherViewModel()
+        vm.selectedIndex = 1
+
+        vm.setHovered(windowID: 30, isHovering: true)
+        #expect(vm.selectedIndex == 1)
+        #expect(vm.hoveredWindowID == 30)
+
+        // Out-of-order enter on card 40 followed by exit on card 30 preserves card 40
+        vm.setHovered(windowID: 40, isHovering: true)
+        vm.setHovered(windowID: 30, isHovering: false)
+        #expect(vm.hoveredWindowID == 40)
+        #expect(vm.selectedIndex == 1)
+
+        vm.isPointerHoverActive = true
+        vm.clearHoverState()
+        #expect(vm.hoveredWindowID == nil)
+        #expect(!vm.isPointerHoverActive)
+        #expect(vm.selectedIndex == 1)
+    }
 }

@@ -100,7 +100,7 @@ public struct SwitcherSession: Sendable {
         return selectedWindow
     }
 
-    /// Directly selects an index (e.g., via mouse hover or click).
+    /// Directly selects an index (e.g., via mouse click).
     @discardableResult
     public mutating func select(index: Int) -> WindowInfo? {
         guard isActive, windows.indices.contains(index) else { return nil }
@@ -137,5 +137,48 @@ public struct SwitcherSession: Sendable {
         isActive = false
         windows = []
         selectedIndex = 0
+    }
+}
+
+/// Controls whether pointer hover chrome (subtle highlight / close button) should be shown.
+/// Opening the switcher or navigating via keyboard suppresses pointer hover until the cursor
+/// intentionally moves past a small threshold. Mouse clicks are never gated by this state.
+public struct PointerHoverGate: Sendable {
+    public private(set) var isHoverActive: Bool = false
+    private var anchorLocation: CGPoint?
+    private let activationDistance: CGFloat
+
+    public init(activationDistance: CGFloat = 2.0) {
+        self.activationDistance = max(0, activationDistance)
+    }
+
+    /// Suppresses hover visuals from the current cursor location until genuine movement occurs.
+    public mutating func suppress(at location: CGPoint) {
+        isHoverActive = false
+        anchorLocation = location
+    }
+
+    /// Resets hover gating completely (e.g., when hiding the switcher panel).
+    public mutating func reset() {
+        isHoverActive = false
+        anchorLocation = nil
+    }
+
+    /// Records a mouse movement event and returns whether hover visuals are now active.
+    @discardableResult
+    public mutating func recordPointerMove(to location: CGPoint) -> Bool {
+        if isHoverActive {
+            return true
+        }
+        guard let anchor = anchorLocation else {
+            anchorLocation = location
+            return false
+        }
+        let dx = location.x - anchor.x
+        let dy = location.y - anchor.y
+        if (dx * dx + dy * dy) >= (activationDistance * activationDistance) {
+            isHoverActive = true
+        }
+        return isHoverActive
     }
 }

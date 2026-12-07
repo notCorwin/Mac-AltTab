@@ -9,6 +9,9 @@ public final class SwitcherPanelController {
     public let viewModel: SwitcherViewModel
 
     private var outsideClickMonitor: Any?
+    private var globalMouseMoveMonitor: Any?
+    private var localMouseMoveMonitor: Any?
+    private var pointerHoverGate = PointerHoverGate()
     public var onOutsideClick: (() -> Void)?
 
     public var isVisible: Bool {
@@ -35,6 +38,7 @@ public final class SwitcherPanelController {
         panel.hasShadow = true
         panel.hidesOnDeactivate = false
         panel.ignoresMouseEvents = false
+        panel.acceptsMouseMovedEvents = true
         panel.isMovable = false
         panel.collectionBehavior = [
             .canJoinAllSpaces,
@@ -74,12 +78,20 @@ public final class SwitcherPanelController {
         )
         let frame = SwitcherLayout.centeredFrame(size: size, in: visible)
 
+        suppressPointerHover()
         panel.setFrame(frame, display: true)
         hostingView.frame = NSRect(origin: .zero, size: frame.size)
         hostingView.layoutSubtreeIfNeeded()
         panel.invalidateShadow()
         panel.orderFrontRegardless()
-        installOutsideClickMonitor()
+        installEventMonitors()
+    }
+
+    public func suppressPointerHover() {
+        pointerHoverGate.suppress(at: NSEvent.mouseLocation)
+        if viewModel.isPointerHoverActive {
+            viewModel.isPointerHoverActive = false
+        }
     }
 
     public func resizeIfVisible(on target: SwitcherScreenTarget) {
@@ -88,7 +100,9 @@ public final class SwitcherPanelController {
     }
 
     public func hide() {
-        removeOutsideClickMonitor()
+        removeEventMonitors()
+        pointerHoverGate.reset()
+        viewModel.clearHoverState()
         panel.orderOut(nil)
     }
 
@@ -107,8 +121,8 @@ public final class SwitcherPanelController {
         }
     }
 
-    private func installOutsideClickMonitor() {
-        removeOutsideClickMonitor()
+    private func installEventMonitors() {
+        removeEventMonitors()
         outsideClickMonitor = NSEvent.addGlobalMonitorForEvents(
             matching: [.leftMouseDown, .rightMouseDown]
         ) { [weak self] _ in
@@ -120,12 +134,45 @@ public final class SwitcherPanelController {
                 }
             }
         }
+
+        globalMouseMoveMonitor = NSEvent.addGlobalMonitorForEvents(
+            matching: [.mouseMoved]
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.handleMouseMoved()
+            }
+        }
+
+        localMouseMoveMonitor = NSEvent.addLocalMonitorForEvents(
+            matching: [.mouseMoved]
+        ) { [weak self] event in
+            Task { @MainActor [weak self] in
+                self?.handleMouseMoved()
+            }
+            return event
+        }
     }
 
-    private func removeOutsideClickMonitor() {
+    private func handleMouseMoved() {
+        guard panel.isVisible else { return }
+        if pointerHoverGate.recordPointerMove(to: NSEvent.mouseLocation),
+           !viewModel.isPointerHoverActive {
+            viewModel.isPointerHoverActive = true
+        }
+    }
+
+    private func removeEventMonitors() {
         if let monitor = outsideClickMonitor {
             NSEvent.removeMonitor(monitor)
             outsideClickMonitor = nil
+        }
+        if let monitor = globalMouseMoveMonitor {
+            NSEvent.removeMonitor(monitor)
+            globalMouseMoveMonitor = nil
+        }
+        if let monitor = localMouseMoveMonitor {
+            NSEvent.removeMonitor(monitor)
+            localMouseMoveMonitor = nil
         }
     }
 }

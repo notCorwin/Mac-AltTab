@@ -7,12 +7,13 @@ import SwiftUI
 public final class SwitcherViewModel: ObservableObject {
     @Published public var items: [SwitcherWindowItem] = []
     @Published public var selectedIndex: Int = 0
+    @Published public var hoveredWindowID: CGWindowID?
+    @Published public var isPointerHoverActive: Bool = false
     @Published public var columns: Int = 1
     @Published public var cardSize: CardSizePreset = .regular
     @Published public var showThumbnails: Bool = true
     @Published public var triggerSymbol: String = "⌘"
 
-    public var onSelectIndex: ((Int) -> Void)?
     public var onCommitIndex: ((Int) -> Void)?
     public var onCloseIndex: ((Int) -> Void)?
 
@@ -21,6 +22,25 @@ public final class SwitcherViewModel: ObservableObject {
     public func updateThumbnail(_ image: NSImage, for windowID: CGWindowID) {
         guard let idx = items.firstIndex(where: { $0.id == windowID }) else { return }
         items[idx].thumbnail = image
+    }
+
+    public func setHovered(windowID: CGWindowID, isHovering: Bool) {
+        if isHovering {
+            if hoveredWindowID != windowID {
+                hoveredWindowID = windowID
+            }
+        } else if hoveredWindowID == windowID {
+            hoveredWindowID = nil
+        }
+    }
+
+    public func clearHoverState() {
+        if hoveredWindowID != nil {
+            hoveredWindowID = nil
+        }
+        if isPointerHoverActive {
+            isPointerHoverActive = false
+        }
     }
 }
 
@@ -173,10 +193,11 @@ public struct SwitcherView: View {
                         WindowCardView(
                             item: item,
                             isSelected: index == viewModel.selectedIndex,
+                            isHovered: viewModel.isPointerHoverActive && viewModel.hoveredWindowID == item.id,
                             cardSize: viewModel.cardSize,
                             showThumbnail: viewModel.showThumbnails,
-                            onHover: {
-                                viewModel.onSelectIndex?(index)
+                            onHoverChanged: { hovering in
+                                viewModel.setHovered(windowID: item.id, isHovering: hovering)
                             },
                             onClick: {
                                 viewModel.onCommitIndex?(index)
@@ -289,13 +310,12 @@ public struct SwitcherView: View {
 private struct WindowCardView: View {
     let item: SwitcherWindowItem
     let isSelected: Bool
+    let isHovered: Bool
     let cardSize: CardSizePreset
     let showThumbnail: Bool
-    let onHover: () -> Void
+    let onHoverChanged: (Bool) -> Void
     let onClick: () -> Void
     let onClose: () -> Void
-
-    @State private var isHovered = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -394,10 +414,7 @@ private struct WindowCardView: View {
         )
         .contentShape(Rectangle())
         .onHover { hovering in
-            isHovered = hovering
-            if hovering {
-                onHover()
-            }
+            onHoverChanged(hovering)
         }
         .onTapGesture {
             onClick()
