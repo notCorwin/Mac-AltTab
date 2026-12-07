@@ -179,27 +179,10 @@ public struct PreferencesView: View {
                     Text(mod.displayName).tag(mod)
                 }
             }
-
-            HStack {
-                Text("面板弹出延迟")
-                Spacer()
-                Slider(
-                    value: Binding(
-                        get: { Double(preferences.showDelayMs) },
-                        set: { preferences.showDelayMs = Int($0.rounded()) }
-                    ),
-                    in: 0...200,
-                    step: 10
-                )
-                .frame(width: 150)
-                Text("\(preferences.showDelayMs) ms")
-                    .font(.system(.body, design: .monospaced))
-                    .frame(width: 56, alignment: .trailing)
-            }
         } header: {
             Text("快捷键与响应")
         } footer: {
-            Text("快速轻按 \(preferences.triggerModifier.symbol)+Tab 立即在最近两个窗口间来回切换；按住 \(preferences.triggerModifier.symbol) 键可展开面板并用 Tab / 方向键遍历所有窗口。")
+            Text("按住 \(preferences.triggerModifier.symbol)+Tab 立即弹出切换面板，并用 Tab / 方向键遍历所有窗口；快速轻按并松开可在最近两个窗口间切换。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }

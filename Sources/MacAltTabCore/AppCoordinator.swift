@@ -27,7 +27,6 @@ public final class AppCoordinator {
 
     private var session = SwitcherSession()
     private var cachedAXElements: [CGWindowID: AXUIElement] = [:]
-    private var pendingShowWorkItem: DispatchWorkItem?
     private var thumbnailTask: Task<Void, Never>?
     private var reopenObserver: NSObjectProtocol?
     private var cancellables = Set<AnyCancellable>()
@@ -204,12 +203,11 @@ public final class AppCoordinator {
         switch action {
         case .triggerOrCycle(let direction):
             if !session.isActive {
-                beginSession(direction: direction, immediateDisplay: false)
+                beginSession(direction: direction)
             } else {
                 _ = session.cycle(direction)
                 viewModel.selectedIndex = session.selectedIndex
                 panelController.suppressPointerHover()
-                showPanelImmediatelyIfNeeded()
             }
 
         case .navigate(let navDir):
@@ -217,7 +215,6 @@ public final class AppCoordinator {
             _ = session.navigate(navDir, columns: viewModel.columns)
             viewModel.selectedIndex = session.selectedIndex
             panelController.suppressPointerHover()
-            showPanelImmediatelyIfNeeded()
 
         case .commit:
             commitSession()
@@ -245,10 +242,10 @@ public final class AppCoordinator {
             return
         }
         interceptor.isSwitcherActive = true
-        beginSession(direction: .forward, immediateDisplay: true)
+        beginSession(direction: .forward)
     }
 
-    private func beginSession(direction: SwitchDirection, immediateDisplay: Bool) {
+    private func beginSession(direction: SwitchDirection) {
         let discovered = discovery.discover(
             includeMinimized: preferences.includeMinimized,
             includeAllSpaces: preferences.includeAllSpaces
@@ -297,32 +294,10 @@ public final class AppCoordinator {
             }
         }
 
-        // Schedule HUD appearance (allows sub-60ms quick flips without flicker)
-        pendingShowWorkItem?.cancel()
-        let delayMs = immediateDisplay ? 0 : max(0, preferences.showDelayMs)
-        if delayMs == 0 {
-            panelController.show(on: preferences.screenTarget)
-        } else {
-            let work = DispatchWorkItem { [weak self] in
-                guard let self, self.session.isActive else { return }
-                self.panelController.show(on: self.preferences.screenTarget)
-            }
-            pendingShowWorkItem = work
-            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(delayMs), execute: work)
-        }
-    }
-
-    private func showPanelImmediatelyIfNeeded() {
-        pendingShowWorkItem?.cancel()
-        pendingShowWorkItem = nil
-        if session.isActive && !panelController.isVisible {
-            panelController.show(on: preferences.screenTarget)
-        }
+        panelController.show(on: preferences.screenTarget)
     }
 
     private func commitSession() {
-        pendingShowWorkItem?.cancel()
-        pendingShowWorkItem = nil
         thumbnailTask?.cancel()
         thumbnailTask = nil
         panelController.hide()
@@ -341,8 +316,6 @@ public final class AppCoordinator {
     }
 
     private func cancelSession() {
-        pendingShowWorkItem?.cancel()
-        pendingShowWorkItem = nil
         thumbnailTask?.cancel()
         thumbnailTask = nil
         panelController.hide()

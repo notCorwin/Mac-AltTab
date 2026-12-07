@@ -84,7 +84,6 @@ public final class AppPreferences: ObservableObject {
         static let includeAllSpaces = "MacAltTab.includeAllSpaces"
         static let screenTarget = "MacAltTab.screenTarget"
         static let cardSize = "MacAltTab.cardSize"
-        static let showDelayMs = "MacAltTab.showDelayMs"
     }
 
     private let defaults: UserDefaults
@@ -121,11 +120,6 @@ public final class AppPreferences: ObservableObject {
         didSet { defaults.set(cardSize.rawValue, forKey: Keys.cardSize) }
     }
 
-    /// Delay (ms) before showing the HUD so quick Cmd+Tab flips feel instantaneous.
-    @Published public var showDelayMs: Int {
-        didSet { defaults.set(showDelayMs, forKey: Keys.showDelayMs) }
-    }
-
     public init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
         self.isEnabled = defaults.object(forKey: Keys.isEnabled) as? Bool ?? true
@@ -136,6 +130,5 @@ public final class AppPreferences: ObservableObject {
         self.includeAllSpaces = defaults.object(forKey: Keys.includeAllSpaces) as? Bool ?? true
         self.screenTarget = SwitcherScreenTarget(rawValue: defaults.string(forKey: Keys.screenTarget) ?? "") ?? .mouseScreen
         self.cardSize = CardSizePreset(rawValue: defaults.string(forKey: Keys.cardSize) ?? "") ?? .regular
-        self.showDelayMs = defaults.object(forKey: Keys.showDelayMs) as? Int ?? 60
     }
 }
