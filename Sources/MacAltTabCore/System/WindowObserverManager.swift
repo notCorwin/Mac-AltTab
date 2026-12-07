@@ -3,23 +3,45 @@ import ApplicationServices
 import CoreGraphics
 import Foundation
 
+private struct SendableAXElement: @unchecked Sendable {
+    let element: AXUIElement
+}
+
+private struct SendableAXObserver: @unchecked Sendable {
+    let observer: AXObserver
+}
+
 /// Watches macOS app activations and per-app Accessibility window notifications
 /// to keep MRU window ordering continuously accurate in real time.
+/// All cross-process AX IPC runs off `@MainActor` so the main RunLoop (and CGEventTap)
+/// is never blocked by slow/unresponsive applications.
 @MainActor
 public final class WindowObserverManager {
     private let mruTracker: MRUTracker
     private let discovery: WindowDiscovery
     private let selfPID = ProcessInfo.processInfo.processIdentifier
+    private let axWorkerQueue = DispatchQueue(
+        label: "com.local.MacAltTab.ax-observer-worker",
+        qos: .userInitiated
+    )
 
     private var observers: [pid_t: AXObserver] = [:]
+    private var pendingAttachPIDs = Set<pid_t>()
     private var workspaceTokens: [NSObjectProtocol] = []
     private var isStarted = false
+    private var lastFocusedWindowID: CGWindowID?
 
     /// Called whenever a regular window becomes focused so subscribers can proactively snapshot it.
     public var onWindowFocused: ((CGWindowID) -> Void)?
 
+    /// Called when focus moves away from a previously focused window so subscribers can snapshot its final state.
+    public var onWindowBlurred: ((CGWindowID) -> Void)?
+
     /// Called when the set or state of regular windows likely changed (for background cache refresh).
     public var onWindowsChanged: (() -> Void)?
+
+    /// Called when a regular application launches so per-PID resources (e.g. icons) can be pre-warmed.
+    public var onAppLaunched: ((pid_t) -> Void)?
 
     /// Called when a regular application terminates so cached per-PID resources (e.g. icons) can be evicted.
     public var onAppTerminated: ((pid_t) -> Void)?
@@ -61,7 +83,8 @@ public final class WindowObserverManager {
                 let isRegular = app.activationPolicy == .regular
                 Task { @MainActor [weak self] in
                     if isRegular {
-                        self?.attachObserver(to: pid)
+                        self?.attachObserverAsync(to: pid)
+                        self?.onAppLaunched?(pid)
                         self?.onWindowsChanged?()
                     }
                 }
@@ -100,6 +123,7 @@ public final class WindowObserverManager {
     public func stop() {
         guard isStarted else { return }
         isStarted = false
+        pendingAttachPIDs.removeAll()
 
         let nc = NSWorkspace.shared.notificationCenter
         for token in workspaceTokens {
@@ -119,25 +143,46 @@ public final class WindowObserverManager {
         for app in NSWorkspace.shared.runningApplications where app.activationPolicy == .regular {
             let pid = app.processIdentifier
             if pid != selfPID && observers[pid] == nil {
-                attachObserver(to: pid)
+                attachObserverAsync(to: pid)
             }
         }
 
-        if let currentID = discovery.currentFocusedWindowID() {
-            mruTracker.recordFocus(windowID: currentID)
+        let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        if let frontPID, frontPID != selfPID {
+            resolveFocusedWindowOffMain(for: frontPID, notifyCallbacks: false)
         }
     }
 
     private func handleAppActivated(pid: pid_t, isRegular: Bool) {
         guard pid != selfPID, isRegular else { return }
         if observers[pid] == nil, AXIsProcessTrusted() {
-            attachObserver(to: pid)
+            attachObserverAsync(to: pid)
         }
-        if let wid = discovery.focusedWindowID(for: pid) {
-            mruTracker.recordFocus(windowID: wid)
+        resolveFocusedWindowOffMain(for: pid, notifyCallbacks: true)
+        onWindowsChanged?()
+    }
+
+    private func resolveFocusedWindowOffMain(for pid: pid_t, notifyCallbacks: Bool) {
+        let discovery = self.discovery
+        axWorkerQueue.async { [weak self] in
+            guard let wid = discovery.focusedWindowID(for: pid) else { return }
+            Task { @MainActor [weak self] in
+                guard let self, self.isStarted else { return }
+                self.recordFocusedWindow(wid, notifyCallbacks: notifyCallbacks)
+            }
+        }
+    }
+
+    private func recordFocusedWindow(_ wid: CGWindowID, notifyCallbacks: Bool) {
+        let previous = lastFocusedWindowID
+        lastFocusedWindowID = wid
+        mruTracker.recordFocus(windowID: wid)
+        if notifyCallbacks {
+            if let previous, previous != wid {
+                onWindowBlurred?(previous)
+            }
             onWindowFocused?(wid)
         }
-        onWindowsChanged?()
     }
 
     private static let observedAXNotifications: [String] = [
@@ -149,53 +194,102 @@ public final class WindowObserverManager {
         kAXUIElementDestroyedNotification
     ]
 
-    private func attachObserver(to pid: pid_t) {
-        guard AXIsProcessTrusted(), pid != selfPID, observers[pid] == nil else { return }
-
-        var observer: AXObserver?
-        let refcon = Unmanaged.passUnretained(self).toOpaque()
-        let result = AXObserverCreate(pid, axObserverCallback, &observer)
-        guard result == .success, let observer else { return }
-
-        let appEl = AXUIElementCreateApplication(pid)
-        for name in Self.observedAXNotifications {
-            AXObserverAddNotification(observer, appEl, name as CFString, refcon)
+    private func attachObserverAsync(to pid: pid_t) {
+        guard isStarted,
+              AXIsProcessTrusted(),
+              pid != selfPID,
+              observers[pid] == nil,
+              !pendingAttachPIDs.contains(pid) else {
+            return
         }
 
-        CFRunLoopAddSource(
-            CFRunLoopGetMain(),
-            AXObserverGetRunLoopSource(observer),
-            .defaultMode
-        )
+        pendingAttachPIDs.insert(pid)
+        let refconBits = UInt(bitPattern: Unmanaged.passUnretained(self).toOpaque())
+        let notifications = Self.observedAXNotifications
 
-        observers[pid] = observer
+        axWorkerQueue.async { [weak self] in
+            var observer: AXObserver?
+            let refcon = UnsafeMutableRawPointer(bitPattern: refconBits)
+            let result = AXObserverCreate(pid, axObserverCallback, &observer)
+            guard result == .success, let observer else {
+                Task { @MainActor [weak self] in
+                    self?.pendingAttachPIDs.remove(pid)
+                }
+                return
+            }
+
+            let appEl = AXUIElementCreateApplication(pid)
+            AXUIElementSetMessagingTimeout(appEl, 0.06)
+            for name in notifications {
+                AXObserverAddNotification(observer, appEl, name as CFString, refcon)
+            }
+
+            let wrapped = SendableAXObserver(observer: observer)
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.pendingAttachPIDs.remove(pid)
+                guard self.isStarted, self.observers[pid] == nil else { return }
+                CFRunLoopAddSource(
+                    CFRunLoopGetMain(),
+                    AXObserverGetRunLoopSource(wrapped.observer),
+                    .defaultMode
+                )
+                self.observers[pid] = wrapped.observer
+            }
+        }
     }
 
     private func detachObserver(for pid: pid_t) {
+        pendingAttachPIDs.remove(pid)
         guard let observer = observers.removeValue(forKey: pid) else { return }
-        let appEl = AXUIElementCreateApplication(pid)
-        for name in Self.observedAXNotifications {
-            AXObserverRemoveNotification(observer, appEl, name as CFString)
-        }
         CFRunLoopRemoveSource(
             CFRunLoopGetMain(),
             AXObserverGetRunLoopSource(observer),
             .defaultMode
         )
+        let wrapped = SendableAXObserver(observer: observer)
+        let notifications = Self.observedAXNotifications
+        axWorkerQueue.async {
+            let appEl = AXUIElementCreateApplication(pid)
+            AXUIElementSetMessagingTimeout(appEl, 0.04)
+            for name in notifications {
+                AXObserverRemoveNotification(wrapped.observer, appEl, name as CFString)
+            }
+        }
     }
 
-    fileprivate func handleAXEvent(windowID: CGWindowID?, notification: String) {
+    fileprivate func enqueueAXEvent(wrapped: SendableAXElement, notification: String) {
+        let discovery = self.discovery
+        let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        let selfPID = self.selfPID
+        let isFocusNotification =
+            notification == kAXFocusedWindowChangedNotification ||
+            notification == kAXMainWindowChangedNotification
+
+        // Resolve CGWindowID off the main thread so slow AX servers never stall CGEventTap.
+        axWorkerQueue.async { [weak self] in
+            var wid = PrivateAPIs.windowID(for: wrapped.element)
+            if wid == nil && isFocusNotification, let frontPID, frontPID != selfPID {
+                wid = discovery.focusedWindowID(for: frontPID)
+            }
+            Task { @MainActor [weak self] in
+                guard let self, self.isStarted else { return }
+                self.handleResolvedAXEvent(windowID: wid, notification: notification)
+            }
+        }
+    }
+
+    private func handleResolvedAXEvent(windowID: CGWindowID?, notification: String) {
         if notification == kAXFocusedWindowChangedNotification || notification == kAXMainWindowChangedNotification {
             if let wid = windowID {
-                mruTracker.recordFocus(windowID: wid)
-                onWindowFocused?(wid)
-            } else if let current = discovery.currentFocusedWindowID() {
-                mruTracker.recordFocus(windowID: current)
-                onWindowFocused?(current)
+                recordFocusedWindow(wid, notifyCallbacks: true)
             }
         } else if notification == kAXUIElementDestroyedNotification {
             if let wid = windowID {
                 mruTracker.remove(windowID: wid)
+                if lastFocusedWindowID == wid {
+                    lastFocusedWindowID = nil
+                }
             }
         }
         onWindowsChanged?()
@@ -211,8 +305,8 @@ private func axObserverCallback(
     guard let refcon else { return }
     let manager = Unmanaged<WindowObserverManager>.fromOpaque(refcon).takeUnretainedValue()
     let name = notification as String
-    let wid = PrivateAPIs.windowID(for: element)
+    let wrapped = SendableAXElement(element: element)
     MainActor.assumeIsolated {
-        manager.handleAXEvent(windowID: wid, notification: name)
+        manager.enqueueAXEvent(wrapped: wrapped, notification: name)
     }
 }

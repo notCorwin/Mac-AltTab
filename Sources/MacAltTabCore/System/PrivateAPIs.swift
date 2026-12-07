@@ -14,9 +14,25 @@ public enum PrivateAPIs {
     private typealias CGSMainConnectionIDFn = @convention(c) () -> Int32
     private typealias CGSCopySpacesForWindowsFn = @convention(c) (Int32, Int32, CFArray) -> CFArray?
     private typealias CGSCopyManagedDisplaySpacesFn = @convention(c) (Int32) -> CFArray?
+    private typealias CGSHWCaptureWindowListFn = @convention(c) (
+        Int32,
+        UnsafeMutablePointer<CGWindowID>,
+        Int32,
+        UInt32
+    ) -> Unmanaged<CFArray>?
+    private typealias CGWindowListCreateImageFn = @convention(c) (
+        CGRect,
+        UInt32,
+        CGWindowID,
+        UInt32
+    ) -> CGImage?
 
     nonisolated(unsafe) private static let appServicesHandle: UnsafeMutableRawPointer? = {
         dlopen("/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices", RTLD_LAZY)
+    }()
+
+    nonisolated(unsafe) private static let coreGraphicsHandle: UnsafeMutableRawPointer? = {
+        dlopen("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics", RTLD_LAZY)
     }()
 
     nonisolated(unsafe) private static let skyLightHandle: UnsafeMutableRawPointer? = {
@@ -77,9 +93,138 @@ public enum PrivateAPIs {
         return unsafeBitCast(sym, to: CGSCopyManagedDisplaySpacesFn.self)
     }()
 
+    private static let _cgsHWCaptureWindowList: CGSHWCaptureWindowListFn? = {
+        guard let handle = skyLightHandle,
+              let sym = dlsym(handle, "CGSHWCaptureWindowList") ?? dlsym(handle, "SLSHWCaptureWindowList") else {
+            return nil
+        }
+        return unsafeBitCast(sym, to: CGSHWCaptureWindowListFn.self)
+    }()
+
+    private static let _cgWindowListCreateImage: CGWindowListCreateImageFn? = {
+        guard let handle = coreGraphicsHandle,
+              let sym = dlsym(handle, "CGWindowListCreateImage") else {
+            return nil
+        }
+        return unsafeBitCast(sym, to: CGWindowListCreateImageFn.self)
+    }()
+
+    /// Result of a fast WindowServer single-window capture.
+    public enum FastCaptureResult: @unchecked Sendable {
+        case captured(CGImage)
+        /// Window is off-stage (e.g., shrunk into Stage Manager sidebar strip) or has no active GPU surface.
+        case offStageOrUnavailable
+    }
+
+    /// Eagerly resolves dynamic handles and symbols off the hotkey critical path.
+    public static func warmUp() {
+        _ = _axGetWindow
+        _ = _getProcessForPID
+        _ = _slpsSetFrontProcessWithOptions
+        _ = _slpsPostEventRecordTo
+        _ = _cgsMainConnectionID
+        _ = _cgsCopySpacesForWindows
+        _ = _cgsCopyManagedDisplaySpaces
+        _ = _cgsHWCaptureWindowList
+        _ = _cgWindowListCreateImage
+    }
+
     /// Returns whether SkyLight Space inspection APIs are available on this macOS version.
     public static var supportsSpaceInspection: Bool {
         _cgsMainConnectionID != nil && _cgsCopySpacesForWindows != nil && _cgsCopyManagedDisplaySpaces != nil
+    }
+
+    /// Returns whether fast WindowServer direct capture is available.
+    public static var supportsHardwareCapture: Bool {
+        _cgWindowListCreateImage != nil || (_cgsMainConnectionID != nil && _cgsHWCaptureWindowList != nil)
+    }
+
+    /// Captures a single window directly from WindowServer at 1x nominal resolution without shadows (~4-6ms).
+    /// Always gated by `CGPreflightScreenCaptureAccess()`.
+    /// Rejects shrunken Stage Manager sidebar miniatures (where captured dimensions are < 55% of `expectedSize`)
+    /// so cached full-resolution thumbnails are never overwritten by distorted sidebar icons.
+    public static func captureWindowFast(
+        windowID: CGWindowID,
+        expectedSize: CGSize? = nil
+    ) -> FastCaptureResult {
+        guard CGPreflightScreenCaptureAccess(), windowID != kCGNullWindowID else {
+            return .offStageOrUnavailable
+        }
+
+        // Primary: CGWindowListCreateImage with kCGWindowListOptionIncludingWindow (1<<3)
+        // and kCGWindowImageBoundsIgnoreFraming (1<<0) | kCGWindowImageNominalResolution (1<<4).
+        // Empirically ~5ms on Apple Silicon with tight window bounds and no shadow padding.
+        if let createImage = _cgWindowListCreateImage {
+            let listOption: UInt32 = 1 << 3 // kCGWindowListOptionIncludingWindow
+            let imageOption: UInt32 = (1 << 0) | (1 << 4) // boundsIgnoreFraming | nominalResolution
+            if let img = createImage(.null, listOption, windowID, imageOption) {
+                if let expectedSize, expectedSize.width >= 100, expectedSize.height >= 80 {
+                    // Reject shrunken Stage Manager sidebar strip thumbnails (e.g., 191x152 for a 1710x1008 window)
+                    if Double(img.width) < Double(expectedSize.width) * 0.55
+                        || Double(img.height) < Double(expectedSize.height) * 0.55 {
+                        return .offStageOrUnavailable
+                    }
+                }
+                return .captured(img)
+            }
+            return .offStageOrUnavailable
+        }
+
+        // Fallback: SkyLight CGSHWCaptureWindowList (0x0200 = nominal resolution)
+        if let mainCID = _cgsMainConnectionID, let captureFn = _cgsHWCaptureWindowList {
+            var wid = windowID
+            if let arr = captureFn(mainCID(), &wid, 1, 0x0200)?.takeRetainedValue(),
+               CFArrayGetCount(arr) == 1,
+               let ptr = CFArrayGetValueAtIndex(arr, 0) {
+                let img = Unmanaged<CGImage>.fromOpaque(ptr).takeUnretainedValue()
+                return .captured(img)
+            }
+        }
+
+        return .offStageOrUnavailable
+    }
+
+    /// Captures multiple windows in parallel directly from WindowServer, returning both
+    /// captured images and any window IDs detected as off-stage/unavailable.
+    public static func captureWindowsFast(
+        windows: [(id: CGWindowID, expectedSize: CGSize?)]
+    ) -> (captured: [CGWindowID: CGImage], offStage: Set<CGWindowID>) {
+        guard CGPreflightScreenCaptureAccess(), supportsHardwareCapture, !windows.isEmpty else {
+            return ([:], [])
+        }
+
+        if windows.count == 1 {
+            let entry = windows[0]
+            switch captureWindowFast(windowID: entry.id, expectedSize: entry.expectedSize) {
+            case .captured(let img):
+                return ([entry.id: img], [])
+            case .offStageOrUnavailable:
+                return ([:], [entry.id])
+            }
+        }
+
+        final class SlotBox: @unchecked Sendable {
+            var results: [FastCaptureResult]
+            init(count: Int) { self.results = Array(repeating: .offStageOrUnavailable, count: count) }
+        }
+        let box = SlotBox(count: windows.count)
+        DispatchQueue.concurrentPerform(iterations: windows.count) { idx in
+            let entry = windows[idx]
+            box.results[idx] = captureWindowFast(windowID: entry.id, expectedSize: entry.expectedSize)
+        }
+
+        var captured: [CGWindowID: CGImage] = [:]
+        captured.reserveCapacity(windows.count)
+        var offStage = Set<CGWindowID>()
+        for idx in 0..<windows.count {
+            switch box.results[idx] {
+            case .captured(let img):
+                captured[windows[idx].id] = img
+            case .offStageOrUnavailable:
+                offStage.insert(windows[idx].id)
+            }
+        }
+        return (captured, offStage)
     }
 
     /// Returns the Space IDs currently active across all connected displays.

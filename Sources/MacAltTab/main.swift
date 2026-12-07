@@ -6,6 +6,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var coordinator: AppCoordinator?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        let args = CommandLine.arguments
+        if let benchIdx = args.firstIndex(of: "--benchmark-latency") {
+            let outPath = (benchIdx + 1 < args.count) ? args[benchIdx + 1] : nil
+            NSApp.setActivationPolicy(.prohibited)
+            Task { @MainActor in
+                _ = await LatencyBenchmark.run(outputPath: outPath)
+                NSApp.terminate(nil)
+            }
+            return
+        }
+
         // Prevent duplicate instances; if already running, bring up the existing instance's Settings window
         if let bundleID = Bundle.main.bundleIdentifier {
             let running = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)

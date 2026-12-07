@@ -24,6 +24,59 @@ public final class SwitcherViewModel: ObservableObject {
         items[idx].thumbnail = image
     }
 
+    /// Applies multiple refreshed thumbnails in a single `@Published` mutation to avoid N redundant SwiftUI diffs.
+    public func updateThumbnails(_ updates: [CGWindowID: NSImage]) {
+        guard !updates.isEmpty, !items.isEmpty else { return }
+        var updated = items
+        var didChange = false
+        for idx in updated.indices {
+            if let image = updates[updated[idx].id] {
+                updated[idx].thumbnail = image
+                didChange = true
+            }
+        }
+        if didChange {
+            items = updated
+        }
+    }
+
+    /// Updates app icon asynchronously for any visible items belonging to `pid` after a cold cache backfill.
+    public func updateAppIcon(_ icon: NSImage, for pid: pid_t) {
+        guard !items.isEmpty else { return }
+        var updated = items
+        var didChange = false
+        for idx in updated.indices where updated[idx].info.pid == pid {
+            updated[idx] = SwitcherWindowItem(
+                info: updated[idx].info,
+                appIcon: icon,
+                thumbnail: updated[idx].thumbnail
+            )
+            didChange = true
+        }
+        if didChange {
+            items = updated
+        }
+    }
+
+    /// Applies session state while avoiding redundant `@Published` notifications for unchanged fields.
+    public func applySession(
+        items newItems: [SwitcherWindowItem],
+        selectedIndex newSelectedIndex: Int,
+        columns newColumns: Int,
+        cardSize newCardSize: CardSizePreset,
+        showThumbnails newShowThumbnails: Bool,
+        triggerSymbol newTriggerSymbol: String
+    ) {
+        if columns != newColumns { columns = newColumns }
+        if cardSize != newCardSize { cardSize = newCardSize }
+        if showThumbnails != newShowThumbnails { showThumbnails = newShowThumbnails }
+        if triggerSymbol != newTriggerSymbol { triggerSymbol = newTriggerSymbol }
+        if hoveredWindowID != nil { hoveredWindowID = nil }
+        if isPointerHoverActive { isPointerHoverActive = false }
+        if selectedIndex != newSelectedIndex { selectedIndex = newSelectedIndex }
+        items = newItems
+    }
+
     public func setHovered(windowID: CGWindowID, isHovering: Bool) {
         if isHovering {
             if hoveredWindowID != windowID {

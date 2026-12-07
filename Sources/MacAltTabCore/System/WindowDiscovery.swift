@@ -8,17 +8,20 @@ public struct DiscoveredWindows: @unchecked Sendable {
     public let axElements: [CGWindowID: AXUIElement]
     public let activeWindowID: CGWindowID?
     public let rejectedWindowIDs: Set<CGWindowID>
+    public let onScreenWindowIDs: Set<CGWindowID>
 
     public init(
         windows: [WindowInfo],
         axElements: [CGWindowID: AXUIElement],
         activeWindowID: CGWindowID?,
-        rejectedWindowIDs: Set<CGWindowID> = []
+        rejectedWindowIDs: Set<CGWindowID> = [],
+        onScreenWindowIDs: Set<CGWindowID> = []
     ) {
         self.windows = windows
         self.axElements = axElements
         self.activeWindowID = activeWindowID
         self.rejectedWindowIDs = rejectedWindowIDs
+        self.onScreenWindowIDs = onScreenWindowIDs
     }
 }
 
@@ -91,6 +94,31 @@ public final class WindowDiscovery: @unchecked Sendable {
             includeAllSpaces: includeAllSpaces,
             mruHeadWindowID: mruHeadWindowID
         )
+    }
+
+    /// Off-main-thread variant of `fastReconcile`, used for speculative pre-reconciliation
+    /// on trigger-modifier keydown so Cmd+Tab itself can reuse a fresh snapshot in <0.1ms.
+    @MainActor
+    public func fastReconcileAsync(
+        cached: DiscoveredWindows?,
+        includeMinimized: Bool = true,
+        includeAllSpaces: Bool = true,
+        mruHeadWindowID: CGWindowID? = nil
+    ) async -> DiscoveredWindows {
+        let apps = snapshotRegularApps()
+        let screenSizes = NSScreen.screens.map(\.frame.size)
+        let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        return await Task.detached(priority: .userInitiated) { [self] in
+            self.performFastReconcile(
+                cached: cached,
+                apps: apps,
+                screenSizes: screenSizes,
+                frontPID: frontPID,
+                includeMinimized: includeMinimized,
+                includeAllSpaces: includeAllSpaces,
+                mruHeadWindowID: mruHeadWindowID
+            )
+        }.value
     }
 
     /// Runs full CG + parallel batched AX discovery completely off the main thread.
@@ -192,40 +220,80 @@ public final class WindowDiscovery: @unchecked Sendable {
     private func readCGWindowList(
         appByPID: [pid_t: AppSnapshot]
     ) -> (cgByID: [CGWindowID: CGRecord], cgRecordsInOrder: [CGRecord], onScreenIDs: Set<CGWindowID>) {
-        let allCGInfos = (CGWindowListCopyWindowInfo([.optionAll, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]]) ?? []
-        let onScreenCGInfos = (CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]]) ?? []
-
-        var onScreenIDs = Set<CGWindowID>(minimumCapacity: onScreenCGInfos.count)
-        for info in onScreenCGInfos {
-            if let num = info[kCGWindowNumber as String] as? UInt32 {
-                onScreenIDs.insert(CGWindowID(num))
-            }
+        guard let rawArray = CGWindowListCopyWindowInfo([.optionAll, .excludeDesktopElements], kCGNullWindowID) else {
+            return ([:], [], [])
         }
 
+        let count = CFArrayGetCount(rawArray)
         var cgByID: [CGWindowID: CGRecord] = [:]
-        cgByID.reserveCapacity(allCGInfos.count)
+        cgByID.reserveCapacity(min(count, 128))
         var cgRecordsInOrder: [CGRecord] = []
-        cgRecordsInOrder.reserveCapacity(allCGInfos.count)
+        cgRecordsInOrder.reserveCapacity(min(count, 128))
+        var onScreenIDs = Set<CGWindowID>(minimumCapacity: 64)
 
-        for (idx, info) in allCGInfos.enumerated() {
-            guard let widNum = info[kCGWindowNumber as String] as? UInt32,
-                  let pidNum = info[kCGWindowOwnerPID as String] as? Int32 else {
-                continue
-            }
-            let pid = pid_t(pidNum)
+        let keyOwnerPID = Unmanaged.passUnretained(kCGWindowOwnerPID).toOpaque()
+        let keyNumber = Unmanaged.passUnretained(kCGWindowNumber).toOpaque()
+        let keyLayer = Unmanaged.passUnretained(kCGWindowLayer).toOpaque()
+        let keyAlpha = Unmanaged.passUnretained(kCGWindowAlpha).toOpaque()
+        let keyName = Unmanaged.passUnretained(kCGWindowName).toOpaque()
+        let keyBounds = Unmanaged.passUnretained(kCGWindowBounds).toOpaque()
+        let keyIsOnscreen = Unmanaged.passUnretained(kCGWindowIsOnscreen).toOpaque()
+
+        for idx in 0..<count {
+            guard let itemPtr = CFArrayGetValueAtIndex(rawArray, idx) else { continue }
+            let dict = Unmanaged<CFDictionary>.fromOpaque(itemPtr).takeUnretainedValue()
+
+            // Fast reject non-regular app windows BEFORE reading any other attributes
+            guard let pidPtr = CFDictionaryGetValue(dict, keyOwnerPID) else { continue }
+            var pidVal: Int32 = 0
+            let pidNum = Unmanaged<CFNumber>.fromOpaque(pidPtr).takeUnretainedValue()
+            guard CFNumberGetValue(pidNum, .sInt32Type, &pidVal) else { continue }
+            let pid = pid_t(pidVal)
             guard appByPID[pid] != nil else { continue }
 
-            let layer = (info[kCGWindowLayer as String] as? Int) ?? -1
-            let alpha = (info[kCGWindowAlpha as String] as? Double) ?? 1.0
-            let name = (info[kCGWindowName as String] as? String) ?? ""
+            guard let widPtr = CFDictionaryGetValue(dict, keyNumber) else { continue }
+            var widVal: Int64 = 0
+            let widNum = Unmanaged<CFNumber>.fromOpaque(widPtr).takeUnretainedValue()
+            guard CFNumberGetValue(widNum, .sInt64Type, &widVal), widVal > 0 else { continue }
+            let wid = CGWindowID(widVal)
+
+            if let onScreenPtr = CFDictionaryGetValue(dict, keyIsOnscreen) {
+                let onScreenBool = Unmanaged<CFBoolean>.fromOpaque(onScreenPtr).takeUnretainedValue()
+                if CFBooleanGetValue(onScreenBool) {
+                    onScreenIDs.insert(wid)
+                }
+            }
+
+            var layer: Int = -1
+            if let layerPtr = CFDictionaryGetValue(dict, keyLayer) {
+                var layerVal: Int32 = -1
+                let layerNum = Unmanaged<CFNumber>.fromOpaque(layerPtr).takeUnretainedValue()
+                if CFNumberGetValue(layerNum, .sInt32Type, &layerVal) {
+                    layer = Int(layerVal)
+                }
+            }
+
+            var alpha: Double = 1.0
+            if let alphaPtr = CFDictionaryGetValue(dict, keyAlpha) {
+                let alphaNum = Unmanaged<CFNumber>.fromOpaque(alphaPtr).takeUnretainedValue()
+                _ = CFNumberGetValue(alphaNum, .doubleType, &alpha)
+            }
+
+            let name: String
+            if let namePtr = CFDictionaryGetValue(dict, keyName) {
+                name = Unmanaged<CFString>.fromOpaque(namePtr).takeUnretainedValue() as String
+            } else {
+                name = ""
+            }
 
             var bounds = CGRect.zero
-            if let boundsDict = info[kCGWindowBounds as String] as? NSDictionary {
+            if let boundsPtr = CFDictionaryGetValue(dict, keyBounds) {
+                let boundsDict = Unmanaged<CFDictionary>.fromOpaque(boundsPtr).takeUnretainedValue()
                 CGRectMakeWithDictionaryRepresentation(boundsDict, &bounds)
             }
 
             let record = CGRecord(
-                wid: CGWindowID(widNum),
+                wid: wid,
                 pid: pid,
                 layer: layer,
                 alpha: alpha,
@@ -233,7 +301,7 @@ public final class WindowDiscovery: @unchecked Sendable {
                 name: name,
                 zOrder: idx
             )
-            cgByID[record.wid] = record
+            cgByID[wid] = record
             cgRecordsInOrder.append(record)
         }
 
@@ -272,17 +340,21 @@ public final class WindowDiscovery: @unchecked Sendable {
                     continue
                 }
 
-                let winSpaces = hasSpaceAPI ? PrivateAPIs.spaceIDs(for: oldWin.id) : []
-                if hasSpaceAPI && !isMinimized && !app.isHidden && winSpaces.isEmpty {
-                    // Window was ordered out / closed since last AX snapshot
-                    continue
-                }
-
                 let onActiveSpace: Bool
-                if hasSpaceAPI && !activeSpaces.isEmpty {
-                    onActiveSpace = !winSpaces.isDisjoint(with: activeSpaces)
+                if isOnScreen {
+                    // On-screen windows are guaranteed to belong to an active Space; skip SkyLight IPC.
+                    onActiveSpace = true
                 } else {
-                    onActiveSpace = isOnScreen || (!isMinimized && !app.isHidden && oldWin.isFullscreen)
+                    let winSpaces = hasSpaceAPI ? PrivateAPIs.spaceIDs(for: oldWin.id) : []
+                    if hasSpaceAPI && !isMinimized && !app.isHidden && winSpaces.isEmpty {
+                        // Window was ordered out / closed since last AX snapshot
+                        continue
+                    }
+                    if hasSpaceAPI && !activeSpaces.isEmpty {
+                        onActiveSpace = !winSpaces.isDisjoint(with: activeSpaces)
+                    } else {
+                        onActiveSpace = !isMinimized && !app.isHidden && oldWin.isFullscreen
+                    }
                 }
 
                 if !includeAllSpaces && !onActiveSpace && !isMinimized && !app.isHidden {
@@ -323,14 +395,16 @@ public final class WindowDiscovery: @unchecked Sendable {
 
             let isOnScreen = onScreenIDs.contains(cg.wid)
             var onActiveSpace = isOnScreen
-            if hasSpaceAPI {
-                let winSpaces = PrivateAPIs.spaceIDs(for: cg.wid)
-                guard !winSpaces.isEmpty else { continue }
-                if !activeSpaces.isEmpty {
-                    onActiveSpace = !winSpaces.isDisjoint(with: activeSpaces)
+            if !isOnScreen {
+                if hasSpaceAPI {
+                    let winSpaces = PrivateAPIs.spaceIDs(for: cg.wid)
+                    guard !winSpaces.isEmpty else { continue }
+                    if !activeSpaces.isEmpty {
+                        onActiveSpace = !winSpaces.isDisjoint(with: activeSpaces)
+                    }
+                } else if cg.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    continue
                 }
-            } else if !isOnScreen && cg.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                continue
             }
 
             // If we already have a cached AX snapshot and this window is not on-screen on the active
@@ -411,7 +485,8 @@ public final class WindowDiscovery: @unchecked Sendable {
             windows: sortedByZ,
             axElements: axElementsByID,
             activeWindowID: activeID,
-            rejectedWindowIDs: rejectedIDs
+            rejectedWindowIDs: rejectedIDs,
+            onScreenWindowIDs: onScreenIDs
         )
     }
 
@@ -562,7 +637,8 @@ public final class WindowDiscovery: @unchecked Sendable {
             windows: sortedByZ,
             axElements: axElementsByID,
             activeWindowID: activeID,
-            rejectedWindowIDs: rejectedWindowIDs
+            rejectedWindowIDs: rejectedWindowIDs,
+            onScreenWindowIDs: onScreenIDs
         )
     }
 

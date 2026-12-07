@@ -1,4 +1,5 @@
 import AppKit
+import QuartzCore
 import SwiftUI
 
 /// Borderless, non-activating floating HUD panel that appears over fullscreen apps and all Spaces.
@@ -13,6 +14,8 @@ public final class SwitcherPanelController {
     private var localMouseMoveMonitor: Any?
     private var pointerHoverGate = PointerHoverGate()
     private var lastShadowSize: CGSize = .zero
+    private var isWarmedUp = false
+    private var pendingMonitorInstall = false
     public var onOutsideClick: (() -> Void)?
 
     public var isVisible: Bool {
@@ -66,7 +69,89 @@ public final class SwitcherPanelController {
         )
     }
 
+    /// Eagerly constructs the SwiftUI WindowCardView + VisualEffectBackground view graph offscreen
+    /// at startup so the very first Cmd+Tab never pays the ~40-60ms cold SwiftUI layout penalty.
+    public func warmUp() {
+        guard !isWarmedUp, !panel.isVisible else { return }
+        isWarmedUp = true
+
+        let dummyIcon = NSWorkspace.shared.icon(for: .application)
+        let dummyInfo = WindowInfo(
+            id: 1,
+            pid: 0,
+            appName: "Warmup",
+            bundleIdentifier: nil,
+            title: "Warmup",
+            frame: CGRect(x: 0, y: 0, width: 640, height: 400),
+            isMinimized: false,
+            isHidden: false,
+            isOnActiveSpace: true,
+            isFullscreen: false
+        )
+        let dummyThumb: NSImage? = {
+            guard let ctx = CGContext(
+                data: nil,
+                width: 16,
+                height: 10,
+                bitsPerComponent: 8,
+                bytesPerRow: 16 * 4,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ), let cg = ctx.makeImage() else { return nil }
+            return NSImage(cgImage: cg, size: NSSize(width: 16, height: 10))
+        }()
+
+        let savedItems = viewModel.items
+        let savedCols = viewModel.columns
+        let savedSelected = viewModel.selectedIndex
+
+        panel.alphaValue = 0
+        viewModel.applySession(
+            items: [SwitcherWindowItem(info: dummyInfo, appIcon: dummyIcon, thumbnail: dummyThumb)],
+            selectedIndex: 0,
+            columns: 1,
+            cardSize: viewModel.cardSize,
+            showThumbnails: true,
+            triggerSymbol: viewModel.triggerSymbol
+        )
+        let warmFrame = NSRect(x: -10000, y: -10000, width: 320, height: 240)
+        panel.setFrame(warmFrame, display: false)
+        hostingView.frame = NSRect(origin: .zero, size: warmFrame.size)
+        hostingView.layoutSubtreeIfNeeded()
+        hostingView.displayIfNeeded()
+        CATransaction.flush()
+
+        viewModel.items = savedItems
+        viewModel.columns = savedCols
+        viewModel.selectedIndex = savedSelected
+        panel.alphaValue = 1
+    }
+
     public func show(on target: SwitcherScreenTarget) {
+        layoutAndPresent(on: target, reinstallMonitors: true)
+    }
+
+    public func suppressPointerHover() {
+        pointerHoverGate.suppress(at: NSEvent.mouseLocation)
+        if viewModel.isPointerHoverActive {
+            viewModel.isPointerHoverActive = false
+        }
+    }
+
+    public func resizeIfVisible(on target: SwitcherScreenTarget) {
+        guard panel.isVisible else { return }
+        layoutAndPresent(on: target, reinstallMonitors: false)
+    }
+
+    public func hide() {
+        pendingMonitorInstall = false
+        removeEventMonitors()
+        pointerHoverGate.reset()
+        viewModel.clearHoverState()
+        panel.orderOut(nil)
+    }
+
+    private func layoutAndPresent(on target: SwitcherScreenTarget, reinstallMonitors: Bool) {
         let screen = targetScreen(for: target)
         let visible = screen.visibleFrame
 
@@ -88,26 +173,18 @@ public final class SwitcherPanelController {
             lastShadowSize = frame.size
         }
         panel.orderFrontRegardless()
-        installEventMonitors()
-    }
 
-    public func suppressPointerHover() {
-        pointerHoverGate.suppress(at: NSEvent.mouseLocation)
-        if viewModel.isPointerHoverActive {
-            viewModel.isPointerHoverActive = false
+        // Defer global NSEvent monitor registration (~0.5-3ms) to the next RunLoop turn
+        // so the first frame commits to WindowServer immediately without waiting on event monitors.
+        if reinstallMonitors && outsideClickMonitor == nil && !pendingMonitorInstall {
+            pendingMonitorInstall = true
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.pendingMonitorInstall else { return }
+                self.pendingMonitorInstall = false
+                guard self.panel.isVisible else { return }
+                self.installEventMonitors()
+            }
         }
-    }
-
-    public func resizeIfVisible(on target: SwitcherScreenTarget) {
-        guard panel.isVisible else { return }
-        show(on: target)
-    }
-
-    public func hide() {
-        removeEventMonitors()
-        pointerHoverGate.reset()
-        viewModel.clearHoverState()
-        panel.orderOut(nil)
     }
 
     private func targetScreen(for target: SwitcherScreenTarget) -> NSScreen {

@@ -214,4 +214,48 @@ struct ThumbnailQualityTests {
 
         #expect(!ThumbnailQuality.isLikelyBlankPlaceholder(sparseOpaque))
     }
+
+    @Test("Single-pass processThumbnail downscales, trims shadow padding, rejects blanks, and preserves Ghostty")
+    func singlePassProcessThumbnailPipeline() {
+        // 1. Large opaque window with shadow padding -> downscaled and trimmed
+        let paddedLarge = makeTestImage(width: 1200, height: 800) { ctx in
+            ctx.clear(CGRect(x: 0, y: 0, width: 1200, height: 800))
+            ctx.setFillColor(CGColor(red: 0, green: 0, blue: 0, alpha: 0.2))
+            ctx.fill(CGRect(x: 40, y: 40, width: 1120, height: 720))
+            ctx.setFillColor(CGColor(red: 0.16, green: 0.18, blue: 0.22, alpha: 1.0))
+            ctx.fill(CGRect(x: 100, y: 100, width: 1000, height: 600))
+            ctx.setFillColor(CGColor(red: 0.9, green: 0.92, blue: 0.98, alpha: 1.0))
+            ctx.fill(CGRect(x: 140, y: 580, width: 420, height: 32))
+        }
+        let processed = ThumbnailQuality.processThumbnail(paddedLarge, maxWidth: 560, maxHeight: 350)
+        #expect(processed != nil)
+        if let processed {
+            #expect(processed.width <= 560)
+            #expect(processed.height <= 350)
+            // Shadow border trimmed so width is significantly tighter than scaled 525px full canvas
+            #expect(processed.width < 480)
+        }
+
+        // 2. Solid gray placeholder -> rejected as nil
+        let blank = makeTestImage(width: 640, height: 400) { ctx in
+            ctx.setFillColor(CGColor(red: 0.3, green: 0.3, blue: 0.3, alpha: 1.0))
+            ctx.fill(CGRect(x: 0, y: 0, width: 640, height: 400))
+        }
+        #expect(ThumbnailQuality.processThumbnail(blank) == nil)
+
+        // 3. Transparent Ghostty-style terminal -> preserved uncropped
+        let ghostty = makeTestImage(width: 640, height: 400) { ctx in
+            ctx.clear(CGRect(x: 0, y: 0, width: 640, height: 400))
+            ctx.setFillColor(CGColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 1.0))
+            for i in 0..<14 {
+                ctx.fill(CGRect(x: 20 + i * 12, y: 356, width: 6, height: 14))
+            }
+        }
+        let processedGhostty = ThumbnailQuality.processThumbnail(ghostty, maxWidth: 560, maxHeight: 350)
+        #expect(processedGhostty != nil)
+        if let processedGhostty {
+            #expect(processedGhostty.width == 560)
+            #expect(processedGhostty.height == 350)
+        }
+    }
 }

@@ -124,9 +124,12 @@ public final class HotkeyInterceptor {
     public var isSwitcherActive: Bool = false
 
     public var onAction: ((HotkeyAction) -> Void)?
+    public var onActionWithTimestamp: ((HotkeyAction, UInt64) -> Void)?
+    public var onTriggerModifierDown: (() -> Void)?
 
     private var eventTap: CFMachPort?
     private var runLoopSource: CFRunLoopSource?
+    private var wasTriggerModifierDown: Bool = false
 
     public var isRunning: Bool {
         eventTap != nil
@@ -182,13 +185,28 @@ public final class HotkeyInterceptor {
     fileprivate func handleEvent(
         type: CGEventType,
         keyCode: Int64,
-        flags: CGEventFlags
+        flags: CGEventFlags,
+        timestampNs: UInt64
     ) -> Bool {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
             if let tap = eventTap {
                 CGEvent.tapEnable(tap: tap, enable: true)
             }
             return false
+        }
+
+        // Speculative rising-edge detection of trigger modifier (e.g. Command down ~30-150ms before Tab)
+        if type == .flagsChanged && isEnabled {
+            let triggerFlag = HotkeyEventEvaluator.requiredFlag(for: triggerModifier)
+            let forbidden = HotkeyEventEvaluator.forbiddenFlags(for: triggerModifier)
+            let isDownCleanly = flags.contains(triggerFlag) && flags.intersection(forbidden).isEmpty
+            if isDownCleanly && !wasTriggerModifierDown && !isSwitcherActive {
+                let preHandler = onTriggerModifierDown
+                DispatchQueue.main.async {
+                    preHandler?()
+                }
+            }
+            wasTriggerModifierDown = flags.contains(triggerFlag)
         }
 
         let evaluation = HotkeyEventEvaluator.evaluate(
@@ -211,8 +229,13 @@ public final class HotkeyInterceptor {
 
             // Dispatch asynchronously on next main turn to keep CGEventTap callback latency sub-millisecond
             let handler = onAction
+            let timedHandler = onActionWithTimestamp
             DispatchQueue.main.async {
-                handler?(action)
+                if let timedHandler {
+                    timedHandler(action, timestampNs)
+                } else {
+                    handler?(action)
+                }
             }
         }
 
@@ -226,6 +249,7 @@ private func hotkeyTapCallback(
     event: CGEvent,
     refcon: UnsafeMutableRawPointer?
 ) -> Unmanaged<CGEvent>? {
+    let timestampNs = DispatchTime.now().uptimeNanoseconds
     guard let refcon else {
         return Unmanaged.passUnretained(event)
     }
@@ -233,7 +257,7 @@ private func hotkeyTapCallback(
     let keyCode = event.getIntegerValueField(.keyboardEventKeycode)
     let flags = event.flags
     let shouldConsume = MainActor.assumeIsolated {
-        interceptor.handleEvent(type: type, keyCode: keyCode, flags: flags)
+        interceptor.handleEvent(type: type, keyCode: keyCode, flags: flags, timestampNs: timestampNs)
     }
     return shouldConsume ? nil : Unmanaged.passUnretained(event)
 }
