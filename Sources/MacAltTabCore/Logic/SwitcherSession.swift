@@ -121,6 +121,26 @@ public struct SwitcherSession: Sendable {
         }
     }
 
+    /// Reconciles the active session with a refreshed window list while preserving the
+    /// currently selected window whenever it still exists.
+    public mutating func reconcile(windows updatedWindows: [WindowInfo]) {
+        guard isActive else { return }
+        guard !updatedWindows.isEmpty else {
+            reset()
+            return
+        }
+
+        let previousSelectedID = selectedWindow?.id
+        self.windows = updatedWindows
+
+        if let previousSelectedID,
+           let matchingIdx = updatedWindows.firstIndex(where: { $0.id == previousSelectedID }) {
+            selectedIndex = matchingIdx
+        } else {
+            selectedIndex = min(selectedIndex, updatedWindows.count - 1)
+        }
+    }
+
     /// Commits the session and returns the window to focus, then resets.
     public mutating func commit() -> WindowInfo? {
         let chosen = selectedWindow

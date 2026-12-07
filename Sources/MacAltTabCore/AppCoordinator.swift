@@ -26,8 +26,13 @@ public final class AppCoordinator {
     public let statusBarController: StatusBarController
 
     private var session = SwitcherSession()
+    private var cachedSnapshot: DiscoveredWindows?
     private var cachedAXElements: [CGWindowID: AXUIElement] = [:]
+    private var appIconCache: [pid_t: NSImage] = [:]
+    private var backgroundDiscoveryTask: Task<Void, Never>?
+    private var activeSessionDiscoveryTask: Task<Void, Never>?
     private var thumbnailTask: Task<Void, Never>?
+    private var supplementalThumbnailTask: Task<Void, Never>?
     private var reopenObserver: NSObjectProtocol?
     private var cancellables = Set<AnyCancellable>()
 
@@ -59,6 +64,7 @@ public final class AppCoordinator {
             guard let self else { return }
             self.observerManager.refreshAllObservers()
             _ = self.interceptor.start()
+            self.scheduleBackgroundDiscoveryRefresh(delayMs: 0)
         }
         permissions.startMonitoring()
 
@@ -72,18 +78,25 @@ public final class AppCoordinator {
             }
         }
 
-        // Seed initial MRU order from current desktop z-order and warm up live thumbnails
-        let initial = discovery.discover(
-            includeMinimized: preferences.includeMinimized,
-            includeAllSpaces: preferences.includeAllSpaces
-        )
-        let seeded = mruTracker.sort(
-            windows: initial.windows,
-            minimizedAtEnd: preferences.minimizedAtEnd,
-            activeWindowID: initial.activeWindowID
-        )
-        if preferences.showThumbnails {
-            thumbnailProvider.warmUp(windowIDs: seeded.map(\.id))
+        // Warm up initial window snapshot, app icons, MRU order, and live thumbnails asynchronously
+        Task { [weak self] in
+            guard let self else { return }
+            let initial = await self.discovery.discoverAsync(
+                includeMinimized: self.preferences.includeMinimized,
+                includeAllSpaces: self.preferences.includeAllSpaces
+            )
+            self.cachedSnapshot = initial
+            let seeded = self.mruTracker.sort(
+                windows: initial.windows,
+                minimizedAtEnd: self.preferences.minimizedAtEnd,
+                activeWindowID: initial.activeWindowID
+            )
+            for win in seeded {
+                _ = self.iconForApp(pid: win.pid)
+            }
+            if self.preferences.showThumbnails {
+                self.thumbnailProvider.warmUp(windowIDs: seeded.map(\.id))
+            }
         }
 
         if permissions.hasAccessibility {
@@ -96,6 +109,8 @@ public final class AppCoordinator {
 
     public func stop() {
         cancelSession()
+        backgroundDiscoveryTask?.cancel()
+        backgroundDiscoveryTask = nil
         if let reopenObserver {
             DistributedNotificationCenter.default().removeObserver(reopenObserver)
             self.reopenObserver = nil
@@ -125,6 +140,15 @@ public final class AppCoordinator {
         observerManager.onWindowFocused = { [weak self] wid in
             guard let self, self.preferences.showThumbnails, !self.session.isActive else { return }
             self.thumbnailProvider.scheduleProactiveCapture(for: wid)
+        }
+
+        observerManager.onWindowsChanged = { [weak self] in
+            guard let self, !self.session.isActive else { return }
+            self.scheduleBackgroundDiscoveryRefresh(delayMs: 150)
+        }
+
+        observerManager.onAppTerminated = { [weak self] pid in
+            self?.appIconCache.removeValue(forKey: pid)
         }
 
         viewModel.onCommitIndex = { [weak self] index in
@@ -195,6 +219,20 @@ public final class AppCoordinator {
                 }
             }
             .store(in: &cancellables)
+
+        preferences.$includeMinimized
+            .dropFirst()
+            .sink { [weak self] _ in
+                self?.scheduleBackgroundDiscoveryRefresh(delayMs: 50)
+            }
+            .store(in: &cancellables)
+
+        preferences.$includeAllSpaces
+            .dropFirst()
+            .sink { [weak self] _ in
+                self?.scheduleBackgroundDiscoveryRefresh(delayMs: 50)
+            }
+            .store(in: &cancellables)
     }
 
     // MARK: - Action Handling
@@ -246,20 +284,25 @@ public final class AppCoordinator {
     }
 
     private func beginSession(direction: SwitchDirection) {
-        let discovered = discovery.discover(
+        // Fast path: reconcile cached AX snapshot against live CGWindowList with ZERO cross-process AX IPC
+        // so the floating HUD appears on the very next frame (~2-5ms).
+        let fast = discovery.fastReconcile(
+            cached: cachedSnapshot,
             includeMinimized: preferences.includeMinimized,
-            includeAllSpaces: preferences.includeAllSpaces
+            includeAllSpaces: preferences.includeAllSpaces,
+            mruHeadWindowID: mruTracker.snapshot.first
         )
-        cachedAXElements = discovered.axElements
+        cachedAXElements = fast.axElements
 
         let ordered = mruTracker.sort(
-            windows: discovered.windows,
+            windows: fast.windows,
             minimizedAtEnd: preferences.minimizedAtEnd,
-            activeWindowID: discovered.activeWindowID
+            activeWindowID: fast.activeWindowID
         )
 
         guard !ordered.isEmpty else {
             interceptor.isSwitcherActive = false
+            scheduleBackgroundDiscoveryRefresh(delayMs: 0)
             return
         }
 
@@ -285,8 +328,12 @@ public final class AppCoordinator {
         viewModel.showThumbnails = preferences.showThumbnails
         viewModel.triggerSymbol = preferences.triggerModifier.symbol
 
+        panelController.show(on: preferences.screenTarget)
+
         // Refresh live thumbnails asynchronously
         thumbnailTask?.cancel()
+        supplementalThumbnailTask?.cancel()
+        supplementalThumbnailTask = nil
         if preferences.showThumbnails {
             let idsToCapture = ordered.map(\.id)
             thumbnailTask = thumbnailProvider.refreshThumbnails(for: idsToCapture) { [weak self] wid, image in
@@ -294,12 +341,126 @@ public final class AppCoordinator {
             }
         }
 
-        panelController.show(on: preferences.screenTarget)
+        // Run full parallel batched AX discovery off the main thread to refresh titles,
+        // newly minimized/off-space windows, and AXUIElement handles without blocking HUD appearance.
+        activeSessionDiscoveryTask?.cancel()
+        let includeMinimized = preferences.includeMinimized
+        let includeAllSpaces = preferences.includeAllSpaces
+        activeSessionDiscoveryTask = Task { [weak self] in
+            guard let self else { return }
+            let refreshed = await self.discovery.discoverAsync(
+                includeMinimized: includeMinimized,
+                includeAllSpaces: includeAllSpaces
+            )
+            guard !Task.isCancelled else { return }
+            self.reconcileActiveSession(with: refreshed)
+        }
+    }
+
+    private func reconcileActiveSession(with refreshed: DiscoveredWindows) {
+        cachedSnapshot = refreshed
+        guard session.isActive else { return }
+
+        cachedAXElements = refreshed.axElements
+        let ordered = mruTracker.sort(
+            windows: refreshed.windows,
+            minimizedAtEnd: preferences.minimizedAtEnd,
+            activeWindowID: nil
+        )
+
+        if ordered.isEmpty {
+            cancelSession()
+            return
+        }
+
+        let previousItems = viewModel.items
+        let previousInfos = previousItems.map(\.info)
+        let changed = previousInfos.count != ordered.count
+            || zip(previousInfos, ordered).contains { lhs, rhs in
+                lhs.id != rhs.id
+                    || lhs.title != rhs.title
+                    || lhs.appName != rhs.appName
+                    || lhs.isMinimized != rhs.isMinimized
+                    || lhs.isHidden != rhs.isHidden
+                    || lhs.isOnActiveSpace != rhs.isOnActiveSpace
+                    || lhs.isFullscreen != rhs.isFullscreen
+            }
+
+        guard changed else { return }
+
+        let existingIDs = Set(previousInfos.map(\.id))
+        let existingThumbs: [CGWindowID: NSImage] = Dictionary(
+            uniqueKeysWithValues: previousItems.compactMap { item in
+                item.thumbnail.map { (item.id, $0) }
+            }
+        )
+
+        session.reconcile(windows: ordered)
+        guard session.isActive else {
+            cancelSession()
+            return
+        }
+
+        let newItems: [SwitcherWindowItem] = ordered.map { win in
+            let icon = iconForApp(pid: win.pid)
+            let thumb = preferences.showThumbnails
+                ? (existingThumbs[win.id] ?? thumbnailProvider.cachedThumbnail(for: win.id))
+                : nil
+            return SwitcherWindowItem(info: win, appIcon: icon, thumbnail: thumb)
+        }
+
+        let countChanged = newItems.count != previousItems.count
+        viewModel.items = newItems
+        viewModel.selectedIndex = session.selectedIndex
+
+        if countChanged {
+            viewModel.columns = panelController.computeColumns(
+                itemCount: newItems.count,
+                screenTarget: preferences.screenTarget,
+                cardSize: preferences.cardSize
+            )
+            panelController.resizeIfVisible(on: preferences.screenTarget)
+        }
+
+        if preferences.showThumbnails {
+            let newlyAddedIDs = ordered.map(\.id).filter { !existingIDs.contains($0) }
+            if !newlyAddedIDs.isEmpty {
+                supplementalThumbnailTask?.cancel()
+                supplementalThumbnailTask = thumbnailProvider.refreshThumbnails(for: newlyAddedIDs) { [weak self] wid, image in
+                    self?.viewModel.updateThumbnail(image, for: wid)
+                }
+            }
+        }
+    }
+
+    private func scheduleBackgroundDiscoveryRefresh(delayMs: Int) {
+        backgroundDiscoveryTask?.cancel()
+        let includeMinimized = preferences.includeMinimized
+        let includeAllSpaces = preferences.includeAllSpaces
+        backgroundDiscoveryTask = Task { [weak self] in
+            if delayMs > 0 {
+                try? await Task.sleep(for: .milliseconds(delayMs))
+            }
+            guard !Task.isCancelled, let self, !self.session.isActive else { return }
+            let snapshot = await self.discovery.discoverAsync(
+                includeMinimized: includeMinimized,
+                includeAllSpaces: includeAllSpaces
+            )
+            guard !Task.isCancelled else { return }
+            self.cachedSnapshot = snapshot
+            for win in snapshot.windows {
+                _ = self.iconForApp(pid: win.pid)
+            }
+        }
     }
 
     private func commitSession() {
+        activeSessionDiscoveryTask?.cancel()
+        activeSessionDiscoveryTask = nil
         thumbnailTask?.cancel()
         thumbnailTask = nil
+        supplementalThumbnailTask?.cancel()
+        supplementalThumbnailTask = nil
         panelController.hide()
         interceptor.isSwitcherActive = false
 
@@ -313,15 +474,21 @@ public final class AppCoordinator {
         if preferences.showThumbnails {
             thumbnailProvider.scheduleProactiveCapture(for: target.id, delayMs: 320)
         }
+        scheduleBackgroundDiscoveryRefresh(delayMs: 180)
     }
 
     private func cancelSession() {
+        activeSessionDiscoveryTask?.cancel()
+        activeSessionDiscoveryTask = nil
         thumbnailTask?.cancel()
         thumbnailTask = nil
+        supplementalThumbnailTask?.cancel()
+        supplementalThumbnailTask = nil
         panelController.hide()
         session.cancel()
         cachedAXElements.removeAll()
         interceptor.isSwitcherActive = false
+        scheduleBackgroundDiscoveryRefresh(delayMs: 180)
     }
 
     private func closeSelectedWindow() {
@@ -408,7 +575,11 @@ public final class AppCoordinator {
     }
 
     private func iconForApp(pid: pid_t) -> NSImage {
+        if let cached = appIconCache[pid] {
+            return cached
+        }
         if let app = NSRunningApplication(processIdentifier: pid), let icon = app.icon {
+            appIconCache[pid] = icon
             return icon
         }
         return NSWorkspace.shared.icon(for: .application)

@@ -196,4 +196,35 @@ struct SwitcherSessionTests {
         #expect(!vm.isPointerHoverActive)
         #expect(vm.selectedIndex == 1)
     }
+
+    @Test("Reconciling windows mid-session preserves the currently selected window ID")
+    func reconcilePreservesSelection() {
+        var session = SwitcherSession()
+        let initial = sampleWindows(4) // ids: 1, 2, 3, 4
+        _ = session.begin(windows: initial, direction: .forward) // selects id 2 (index 1)
+        _ = session.cycle(.forward) // selects id 3 (index 2)
+        #expect(session.selectedWindow?.id == 3)
+
+        // Background AX refresh inserts a new window at index 0 and drops id 1
+        let updated = [
+            WindowInfo(id: 99, pid: 200, appName: "NewApp", title: "Fresh"),
+            initial[1],
+            WindowInfo(id: 3, pid: 103, appName: "App 3", title: "Updated Title 3"),
+            initial[3]
+        ]
+        session.reconcile(windows: updated)
+        #expect(session.isActive)
+        #expect(session.selectedWindow?.id == 3)
+        #expect(session.selectedWindow?.title == "Updated Title 3")
+        #expect(session.selectedIndex == 2)
+
+        // If selected window disappears, index clamps cleanly
+        session.reconcile(windows: [updated[0], updated[1]])
+        #expect(session.isActive)
+        #expect(session.selectedIndex == 1)
+
+        // Empty list resets the session
+        session.reconcile(windows: [])
+        #expect(!session.isActive)
+    }
 }

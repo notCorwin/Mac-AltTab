@@ -12,6 +12,7 @@ public final class SwitcherPanelController {
     private var globalMouseMoveMonitor: Any?
     private var localMouseMoveMonitor: Any?
     private var pointerHoverGate = PointerHoverGate()
+    private var lastShadowSize: CGSize = .zero
     public var onOutsideClick: (() -> Void)?
 
     public var isVisible: Bool {
@@ -79,10 +80,13 @@ public final class SwitcherPanelController {
         let frame = SwitcherLayout.centeredFrame(size: size, in: visible)
 
         suppressPointerHover()
-        panel.setFrame(frame, display: true)
+        panel.setFrame(frame, display: false)
         hostingView.frame = NSRect(origin: .zero, size: frame.size)
         hostingView.layoutSubtreeIfNeeded()
-        panel.invalidateShadow()
+        if lastShadowSize != frame.size {
+            panel.invalidateShadow()
+            lastShadowSize = frame.size
+        }
         panel.orderFrontRegardless()
         installEventMonitors()
     }

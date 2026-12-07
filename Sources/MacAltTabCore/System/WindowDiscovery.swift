@@ -3,53 +3,209 @@ import ApplicationServices
 import CoreGraphics
 import Foundation
 
-public struct DiscoveredWindows {
+public struct DiscoveredWindows: @unchecked Sendable {
     public let windows: [WindowInfo]
     public let axElements: [CGWindowID: AXUIElement]
     public let activeWindowID: CGWindowID?
+    public let rejectedWindowIDs: Set<CGWindowID>
+
+    public init(
+        windows: [WindowInfo],
+        axElements: [CGWindowID: AXUIElement],
+        activeWindowID: CGWindowID?,
+        rejectedWindowIDs: Set<CGWindowID> = []
+    ) {
+        self.windows = windows
+        self.axElements = axElements
+        self.activeWindowID = activeWindowID
+        self.rejectedWindowIDs = rejectedWindowIDs
+    }
 }
 
 /// Discovers switchable user windows across all running regular apps, minimized windows, and Spaces.
-public final class WindowDiscovery {
+public final class WindowDiscovery: @unchecked Sendable {
     private let selfPID = ProcessInfo.processInfo.processIdentifier
+
+    private struct AppSnapshot: Sendable {
+        let pid: pid_t
+        let localizedName: String?
+        let bundleIdentifier: String?
+        let isHidden: Bool
+    }
+
+    private struct CGRecord: Sendable {
+        let wid: CGWindowID
+        let pid: pid_t
+        let layer: Int
+        let alpha: Double
+        let bounds: CGRect
+        let name: String
+        let zOrder: Int
+    }
+
+    private struct AppAXResult: @unchecked Sendable {
+        var windows: [WindowInfo] = []
+        var axElements: [CGWindowID: AXUIElement] = [:]
+        var zOrders: [CGWindowID: Int] = [:]
+        var seenIDs: Set<CGWindowID> = []
+        var rejectedIDs: Set<CGWindowID> = []
+    }
+
+    private final class ConcurrentResults: @unchecked Sendable {
+        var slots: [AppAXResult]
+        init(count: Int) {
+            self.slots = Array(repeating: AppAXResult(), count: count)
+        }
+    }
+
+    private static let batchedWindowAttributes: [String] = [
+        kAXRoleAttribute,
+        kAXSubroleAttribute,
+        kAXTitleAttribute,
+        kAXMinimizedAttribute,
+        "AXFullScreen",
+        kAXPositionAttribute,
+        kAXSizeAttribute
+    ]
 
     public init() {}
 
+    /// Fast, non-blocking synchronous reconciliation using WindowServer CGWindowList + a cached
+    /// AX snapshot. Performs ZERO cross-process AX IPC calls so the switcher HUD opens in ~2-4ms.
+    @MainActor
+    public func fastReconcile(
+        cached: DiscoveredWindows?,
+        includeMinimized: Bool = true,
+        includeAllSpaces: Bool = true,
+        mruHeadWindowID: CGWindowID? = nil
+    ) -> DiscoveredWindows {
+        let apps = snapshotRegularApps()
+        let screenSizes = NSScreen.screens.map(\.frame.size)
+        let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        return performFastReconcile(
+            cached: cached,
+            apps: apps,
+            screenSizes: screenSizes,
+            frontPID: frontPID,
+            includeMinimized: includeMinimized,
+            includeAllSpaces: includeAllSpaces,
+            mruHeadWindowID: mruHeadWindowID
+        )
+    }
+
+    /// Runs full CG + parallel batched AX discovery completely off the main thread.
+    @MainActor
+    public func discoverAsync(
+        includeMinimized: Bool = true,
+        includeAllSpaces: Bool = true
+    ) async -> DiscoveredWindows {
+        let apps = snapshotRegularApps()
+        let screenSizes = NSScreen.screens.map(\.frame.size)
+        let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
+
+        return await Task.detached(priority: .userInitiated) { [self] in
+            self.performFullDiscover(
+                apps: apps,
+                screenSizes: screenSizes,
+                frontPID: frontPID,
+                includeMinimized: includeMinimized,
+                includeAllSpaces: includeAllSpaces
+            )
+        }.value
+    }
+
     /// Discovers all valid switchable windows in WindowServer z-order (front-to-back fallback).
+    @MainActor
     public func discover(
         includeMinimized: Bool = true,
         includeAllSpaces: Bool = true
     ) -> DiscoveredWindows {
-        let regularApps = NSWorkspace.shared.runningApplications.filter {
-            $0.activationPolicy == .regular && $0.processIdentifier != selfPID && !$0.isTerminated
-        }
-        let appByPID: [pid_t: NSRunningApplication] = Dictionary(
-            uniqueKeysWithValues: regularApps.map { ($0.processIdentifier, $0) }
+        let apps = snapshotRegularApps()
+        let screenSizes = NSScreen.screens.map(\.frame.size)
+        let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        return performFullDiscover(
+            apps: apps,
+            screenSizes: screenSizes,
+            frontPID: frontPID,
+            includeMinimized: includeMinimized,
+            includeAllSpaces: includeAllSpaces
         )
+    }
 
-        // 1. Read WindowServer window lists (all spaces & current active space)
+    /// Queries the currently focused window ID of the frontmost application.
+    public func currentFocusedWindowID() -> CGWindowID? {
+        guard AXIsProcessTrusted(),
+              let frontApp = NSWorkspace.shared.frontmostApplication,
+              frontApp.processIdentifier != selfPID else {
+            return nil
+        }
+        return focusedWindowID(for: frontApp.processIdentifier)
+    }
+
+    public func focusedWindowID(for pid: pid_t) -> CGWindowID? {
+        guard pid != selfPID else { return nil }
+        let appEl = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(appEl, 0.06)
+
+        var focusedRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(appEl, kAXFocusedWindowAttribute as CFString, &focusedRef) == .success,
+           let focusedRef,
+           CFGetTypeID(focusedRef) == AXUIElementGetTypeID() {
+            let axWin = unsafeDowncast(focusedRef, to: AXUIElement.self)
+            if let wid = PrivateAPIs.windowID(for: axWin) {
+                return wid
+            }
+        }
+
+        var mainRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(appEl, kAXMainWindowAttribute as CFString, &mainRef) == .success,
+           let mainRef,
+           CFGetTypeID(mainRef) == AXUIElementGetTypeID() {
+            let axWin = unsafeDowncast(mainRef, to: AXUIElement.self)
+            if let wid = PrivateAPIs.windowID(for: axWin) {
+                return wid
+            }
+        }
+
+        return nil
+    }
+
+    // MARK: - Core Implementations
+
+    @MainActor
+    private func snapshotRegularApps() -> [AppSnapshot] {
+        NSWorkspace.shared.runningApplications.compactMap { app in
+            guard app.activationPolicy == .regular,
+                  app.processIdentifier != selfPID,
+                  !app.isTerminated else {
+                return nil
+            }
+            return AppSnapshot(
+                pid: app.processIdentifier,
+                localizedName: app.localizedName,
+                bundleIdentifier: app.bundleIdentifier,
+                isHidden: app.isHidden
+            )
+        }
+    }
+
+    private func readCGWindowList(
+        appByPID: [pid_t: AppSnapshot]
+    ) -> (cgByID: [CGWindowID: CGRecord], cgRecordsInOrder: [CGRecord], onScreenIDs: Set<CGWindowID>) {
         let allCGInfos = (CGWindowListCopyWindowInfo([.optionAll, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]]) ?? []
         let onScreenCGInfos = (CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]]) ?? []
 
-        var onScreenIDs = Set<CGWindowID>()
+        var onScreenIDs = Set<CGWindowID>(minimumCapacity: onScreenCGInfos.count)
         for info in onScreenCGInfos {
             if let num = info[kCGWindowNumber as String] as? UInt32 {
                 onScreenIDs.insert(CGWindowID(num))
             }
         }
 
-        struct CGRecord {
-            let wid: CGWindowID
-            let pid: pid_t
-            let layer: Int
-            let alpha: Double
-            let bounds: CGRect
-            let name: String
-            let zOrder: Int
-        }
-
         var cgByID: [CGWindowID: CGRecord] = [:]
+        cgByID.reserveCapacity(allCGInfos.count)
         var cgRecordsInOrder: [CGRecord] = []
+        cgRecordsInOrder.reserveCapacity(allCGInfos.count)
 
         for (idx, info) in allCGInfos.enumerated() {
             guard let widNum = info[kCGWindowNumber as String] as? UInt32,
@@ -81,131 +237,265 @@ public final class WindowDiscovery {
             cgRecordsInOrder.append(record)
         }
 
-        // 2. Query Accessibility windows for every regular app (gives active space + minimized + hidden + exact titles)
-        var axElementsByID: [CGWindowID: AXUIElement] = [:]
+        return (cgByID, cgRecordsInOrder, onScreenIDs)
+    }
+
+    private func performFastReconcile(
+        cached: DiscoveredWindows?,
+        apps: [AppSnapshot],
+        screenSizes: [CGSize],
+        frontPID: pid_t?,
+        includeMinimized: Bool,
+        includeAllSpaces: Bool,
+        mruHeadWindowID: CGWindowID?
+    ) -> DiscoveredWindows {
+        let appByPID: [pid_t: AppSnapshot] = Dictionary(uniqueKeysWithValues: apps.map { ($0.pid, $0) })
+        let (cgByID, cgRecordsInOrder, onScreenIDs) = readCGWindowList(appByPID: appByPID)
+
+        let hasSpaceAPI = PrivateAPIs.supportsSpaceInspection
+        let activeSpaces = hasSpaceAPI ? PrivateAPIs.activeSpaceIDs() : []
+        let rejectedIDs = cached?.rejectedWindowIDs ?? []
+
         var windowByID: [CGWindowID: WindowInfo] = [:]
+        var axElementsByID: [CGWindowID: AXUIElement] = [:]
         var zOrderByID: [CGWindowID: Int] = [:]
-        var seenAXWindowIDs = Set<CGWindowID>()
+
+        // 1. Reconcile cached windows against live CGWindowList & Space membership
+        if let cached {
+            for oldWin in cached.windows {
+                guard let app = appByPID[oldWin.pid] else { continue }
+                guard let cg = cgByID[oldWin.id] else { continue }
+
+                let isOnScreen = onScreenIDs.contains(oldWin.id)
+                let isMinimized = oldWin.isMinimized && !isOnScreen
+                if isMinimized && !includeMinimized {
+                    continue
+                }
+
+                let winSpaces = hasSpaceAPI ? PrivateAPIs.spaceIDs(for: oldWin.id) : []
+                if hasSpaceAPI && !isMinimized && !app.isHidden && winSpaces.isEmpty {
+                    // Window was ordered out / closed since last AX snapshot
+                    continue
+                }
+
+                let onActiveSpace: Bool
+                if hasSpaceAPI && !activeSpaces.isEmpty {
+                    onActiveSpace = !winSpaces.isDisjoint(with: activeSpaces)
+                } else {
+                    onActiveSpace = isOnScreen || (!isMinimized && !app.isHidden && oldWin.isFullscreen)
+                }
+
+                if !includeAllSpaces && !onActiveSpace && !isMinimized && !app.isHidden {
+                    continue
+                }
+
+                let bounds = (cg.bounds.width > 1 && cg.bounds.height > 1) ? cg.bounds : oldWin.frame
+                let title = !cg.name.isEmpty ? cg.name : oldWin.title
+                let isFullscreen = oldWin.isFullscreen || screenSizes.contains { size in
+                    abs(bounds.width - size.width) < 4 && abs(bounds.height - size.height) < 4
+                }
+
+                windowByID[oldWin.id] = WindowInfo(
+                    id: oldWin.id,
+                    pid: oldWin.pid,
+                    appName: app.localizedName ?? oldWin.appName,
+                    bundleIdentifier: app.bundleIdentifier ?? oldWin.bundleIdentifier,
+                    title: title,
+                    frame: bounds,
+                    isMinimized: isMinimized,
+                    isHidden: app.isHidden,
+                    isOnActiveSpace: onActiveSpace,
+                    isFullscreen: isFullscreen
+                )
+                if let axEl = cached.axElements[oldWin.id] {
+                    axElementsByID[oldWin.id] = axEl
+                }
+                zOrderByID[oldWin.id] = cg.zOrder
+            }
+        }
+
+        // 2. Pick up any newly opened standard windows from live CGWindowList
+        for cg in cgRecordsInOrder {
+            guard windowByID[cg.wid] == nil else { continue }
+            guard !rejectedIDs.contains(cg.wid) else { continue }
+            guard let app = appByPID[cg.pid] else { continue }
+            guard cg.bounds.width >= 120, cg.bounds.height >= 80 else { continue }
+
+            let isOnScreen = onScreenIDs.contains(cg.wid)
+            var onActiveSpace = isOnScreen
+            if hasSpaceAPI {
+                let winSpaces = PrivateAPIs.spaceIDs(for: cg.wid)
+                guard !winSpaces.isEmpty else { continue }
+                if !activeSpaces.isEmpty {
+                    onActiveSpace = !winSpaces.isDisjoint(with: activeSpaces)
+                }
+            } else if !isOnScreen && cg.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                continue
+            }
+
+            // If we already have a cached AX snapshot and this window is not on-screen on the active
+            // space without a title, let the async AX refresh decide whether it's a real user window.
+            if cached != nil && onActiveSpace && !isOnScreen && cg.name.isEmpty {
+                continue
+            }
+
+            let candidate = WindowFilter.Candidate(
+                windowID: cg.wid,
+                pid: cg.pid,
+                ownerBundleID: app.bundleIdentifier,
+                isRegularApp: true,
+                layer: cg.layer,
+                alpha: cg.alpha,
+                bounds: cg.bounds,
+                axRole: nil,
+                axSubrole: nil,
+                isMinimized: false,
+                isHidden: app.isHidden,
+                isOnActiveSpace: onActiveSpace
+            )
+
+            guard WindowFilter.shouldInclude(
+                candidate,
+                selfPID: selfPID,
+                includeMinimized: includeMinimized,
+                includeAllSpaces: includeAllSpaces
+            ) else {
+                continue
+            }
+
+            let isFullscreen = screenSizes.contains { size in
+                abs(cg.bounds.width - size.width) < 4 && abs(cg.bounds.height - size.height) < 4
+            }
+
+            windowByID[cg.wid] = WindowInfo(
+                id: cg.wid,
+                pid: cg.pid,
+                appName: app.localizedName ?? app.bundleIdentifier ?? "App",
+                bundleIdentifier: app.bundleIdentifier,
+                title: cg.name,
+                frame: cg.bounds,
+                isMinimized: false,
+                isHidden: app.isHidden,
+                isOnActiveSpace: onActiveSpace,
+                isFullscreen: isFullscreen
+            )
+            zOrderByID[cg.wid] = cg.zOrder
+        }
+
+        let sortedByZ = windowByID.values.sorted { lhs, rhs in
+            let lz = zOrderByID[lhs.id] ?? Int.max
+            let rz = zOrderByID[rhs.id] ?? Int.max
+            if lz != rz { return lz < rz }
+            return lhs.id < rhs.id
+        }
+
+        // Determine activeWindowID without any AX IPC:
+        // If MRU head already belongs to the frontmost app, trust MRU (handles same-app multi-window);
+        // otherwise pick the topmost on-screen window of the frontmost app in z-order.
+        let activeID: CGWindowID?
+        if let frontPID, frontPID != selfPID {
+            if let headID = mruHeadWindowID,
+               let headWin = windowByID[headID],
+               headWin.pid == frontPID,
+               !headWin.isMinimized {
+                activeID = headID
+            } else {
+                activeID = sortedByZ.first(where: { $0.pid == frontPID && onScreenIDs.contains($0.id) })?.id
+                    ?? sortedByZ.first(where: { $0.pid == frontPID })?.id
+            }
+        } else {
+            activeID = nil
+        }
+
+        return DiscoveredWindows(
+            windows: sortedByZ,
+            axElements: axElementsByID,
+            activeWindowID: activeID,
+            rejectedWindowIDs: rejectedIDs
+        )
+    }
+
+    private func performFullDiscover(
+        apps: [AppSnapshot],
+        screenSizes: [CGSize],
+        frontPID: pid_t?,
+        includeMinimized: Bool,
+        includeAllSpaces: Bool
+    ) -> DiscoveredWindows {
+        let appByPID: [pid_t: AppSnapshot] = Dictionary(uniqueKeysWithValues: apps.map { ($0.pid, $0) })
+        let (cgByID, cgRecordsInOrder, onScreenIDs) = readCGWindowList(appByPID: appByPID)
 
         let hasAX = AXIsProcessTrusted()
         let hasSpaceAPI = PrivateAPIs.supportsSpaceInspection
         let activeSpaces = hasSpaceAPI ? PrivateAPIs.activeSpaceIDs() : []
 
-        if hasAX {
-            for app in regularApps {
-                let pid = app.processIdentifier
-                let appEl = AXUIElementCreateApplication(pid)
-                AXUIElementSetMessagingTimeout(appEl, 0.12)
+        var axElementsByID: [CGWindowID: AXUIElement] = [:]
+        var windowByID: [CGWindowID: WindowInfo] = [:]
+        var zOrderByID: [CGWindowID: Int] = [:]
+        var seenAXWindowIDs = Set<CGWindowID>()
+        var rejectedWindowIDs = Set<CGWindowID>()
 
-                var value: CFTypeRef?
-                let err = AXUIElementCopyAttributeValue(appEl, kAXWindowsAttribute as CFString, &value)
-                guard err == .success, let axWindows = value as? [AXUIElement] else {
-                    continue
+        // 2. Query Accessibility windows for all regular apps in parallel using batched attribute reads
+        if hasAX && !apps.isEmpty {
+            let results = ConcurrentResults(count: apps.count)
+            let selfPID = self.selfPID
+
+            DispatchQueue.concurrentPerform(iterations: apps.count) { idx in
+                let app = apps[idx]
+                results.slots[idx] = Self.queryAXWindows(
+                    for: app,
+                    cgByID: cgByID,
+                    onScreenIDs: onScreenIDs,
+                    hasSpaceAPI: hasSpaceAPI,
+                    activeSpaces: activeSpaces,
+                    selfPID: selfPID,
+                    includeMinimized: includeMinimized,
+                    includeAllSpaces: includeAllSpaces
+                )
+            }
+
+            for res in results.slots {
+                seenAXWindowIDs.formUnion(res.seenIDs)
+                rejectedWindowIDs.formUnion(res.rejectedIDs)
+                for win in res.windows {
+                    windowByID[win.id] = win
                 }
-
-                for axWin in axWindows {
-                    guard let wid = PrivateAPIs.windowID(for: axWin) else { continue }
-                    seenAXWindowIDs.insert(wid)
-
-                    let role = Self.stringAttribute(axWin, kAXRoleAttribute)
-                    let subrole = Self.stringAttribute(axWin, kAXSubroleAttribute)
-                    let axTitle = Self.stringAttribute(axWin, kAXTitleAttribute) ?? ""
-                    let isMinimized = Self.boolAttribute(axWin, kAXMinimizedAttribute) ?? false
-                    let isFullscreen = Self.boolAttribute(axWin, "AXFullScreen") ?? false
-                    let axFrame = Self.frameAttribute(axWin)
-
-                    let cg = cgByID[wid]
-                    let layer = cg?.layer ?? 0
-                    let alpha = cg?.alpha ?? 1.0
-                    let bounds = (axFrame.width > 1 && axFrame.height > 1) ? axFrame : (cg?.bounds ?? .zero)
-                    let winSpaces = hasSpaceAPI ? PrivateAPIs.spaceIDs(for: wid) : []
-                    let onActiveSpace: Bool
-                    if hasSpaceAPI && !activeSpaces.isEmpty {
-                        onActiveSpace = !winSpaces.isDisjoint(with: activeSpaces)
-                    } else {
-                        onActiveSpace = onScreenIDs.contains(wid) || (!isMinimized && !app.isHidden && isFullscreen)
-                    }
-
-                    let candidate = WindowFilter.Candidate(
-                        windowID: wid,
-                        pid: pid,
-                        ownerBundleID: app.bundleIdentifier,
-                        isRegularApp: true,
-                        layer: layer,
-                        alpha: alpha,
-                        bounds: bounds,
-                        axRole: role,
-                        axSubrole: subrole,
-                        isMinimized: isMinimized,
-                        isHidden: app.isHidden,
-                        isOnActiveSpace: onActiveSpace
-                    )
-
-                    guard WindowFilter.shouldInclude(
-                        candidate,
-                        selfPID: selfPID,
-                        includeMinimized: includeMinimized,
-                        includeAllSpaces: includeAllSpaces
-                    ) else {
-                        continue
-                    }
-
-                    let title = axTitle.isEmpty ? (cg?.name ?? "") : axTitle
-                    let appName = app.localizedName ?? app.bundleIdentifier ?? "App"
-
-                    let info = WindowInfo(
-                        id: wid,
-                        pid: pid,
-                        appName: appName,
-                        bundleIdentifier: app.bundleIdentifier,
-                        title: title,
-                        frame: bounds,
-                        isMinimized: isMinimized,
-                        isHidden: app.isHidden,
-                        isOnActiveSpace: onActiveSpace,
-                        isFullscreen: isFullscreen
-                    )
-
-                    windowByID[wid] = info
-                    axElementsByID[wid] = axWin
-                    zOrderByID[wid] = cg?.zOrder ?? Int.max
+                for (wid, axEl) in res.axElements {
+                    axElementsByID[wid] = axEl
+                }
+                for (wid, z) in res.zOrders {
+                    zOrderByID[wid] = z
                 }
             }
         }
 
         // 3. Merge real off-Space windows from CGWindowList (not returned by AX on current Space).
-        //    Crucially, filter out ordered-out / closed phantom NSWindows that belong to ZERO Spaces
-        //    (e.g. cached helper/login/settings windows kept in memory by WeChat, QQ, Craft, Safari, Ghostty).
+        //    Crucially, filter out ordered-out / closed phantom NSWindows that belong to ZERO Spaces.
         if includeAllSpaces {
-            let screenSizes = NSScreen.screens.map(\.frame.size)
             for cg in cgRecordsInOrder {
                 guard windowByID[cg.wid] == nil else { continue }
-                // If AX saw it on the active space and rejected it (e.g. popover/toolbar), do not re-add it.
                 if seenAXWindowIDs.contains(cg.wid) { continue }
-                // If AX is trusted and window is on-screen on the current space, AX should have seen it
-                // unless it is a non-standard overlay/helper. Skip those to avoid clutter.
-                if hasAX && onScreenIDs.contains(cg.wid) { continue }
+                if hasAX && onScreenIDs.contains(cg.wid) {
+                    rejectedWindowIDs.insert(cg.wid)
+                    continue
+                }
 
                 guard let app = appByPID[cg.pid] else { continue }
-                // Require reasonable dimensions for off-space CG-only windows
                 guard cg.bounds.width >= 120, cg.bounds.height >= 80 else { continue }
 
                 var onActiveSpace = onScreenIDs.contains(cg.wid)
                 if hasSpaceAPI {
                     let winSpaces = PrivateAPIs.spaceIDs(for: cg.wid)
-                    // Phantom / ordered-out NSWindows belong to no macOS Space at all -> always skip!
                     guard !winSpaces.isEmpty else { continue }
 
                     if !activeSpaces.isEmpty {
                         onActiveSpace = !winSpaces.isDisjoint(with: activeSpaces)
-                        // If AX is trusted and this window is on the current active Space yet AX did not
-                        // return it, it is a hidden helper window (e.g. closed Safari sheet/pref), not a user window.
                         if hasAX && onActiveSpace {
+                            rejectedWindowIDs.insert(cg.wid)
                             continue
                         }
                     }
                 } else if hasAX && cg.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    // Fallback when Space API is unavailable: skip untitled off-screen CG-only windows
                     continue
                 }
 
@@ -263,53 +553,172 @@ public final class WindowDiscovery {
             return lhs.id < rhs.id
         }
 
-        let activeID = currentFocusedWindowID()
+        let activeID: CGWindowID? = {
+            guard hasAX, let frontPID, frontPID != selfPID else { return nil }
+            return focusedWindowID(for: frontPID)
+        }()
 
         return DiscoveredWindows(
             windows: sortedByZ,
             axElements: axElementsByID,
-            activeWindowID: activeID
+            activeWindowID: activeID,
+            rejectedWindowIDs: rejectedWindowIDs
         )
     }
 
-    /// Queries the currently focused window ID of the frontmost application.
-    public func currentFocusedWindowID() -> CGWindowID? {
-        guard AXIsProcessTrusted(),
-              let frontApp = NSWorkspace.shared.frontmostApplication,
-              frontApp.processIdentifier != selfPID else {
-            return nil
-        }
-        return focusedWindowID(for: frontApp.processIdentifier)
-    }
-
-    public func focusedWindowID(for pid: pid_t) -> CGWindowID? {
+    private static func queryAXWindows(
+        for app: AppSnapshot,
+        cgByID: [CGWindowID: CGRecord],
+        onScreenIDs: Set<CGWindowID>,
+        hasSpaceAPI: Bool,
+        activeSpaces: Set<UInt64>,
+        selfPID: pid_t,
+        includeMinimized: Bool,
+        includeAllSpaces: Bool
+    ) -> AppAXResult {
+        var result = AppAXResult()
+        let pid = app.pid
         let appEl = AXUIElementCreateApplication(pid)
-        AXUIElementSetMessagingTimeout(appEl, 0.1)
+        AXUIElementSetMessagingTimeout(appEl, 0.06)
 
-        var focusedRef: CFTypeRef?
-        if AXUIElementCopyAttributeValue(appEl, kAXFocusedWindowAttribute as CFString, &focusedRef) == .success,
-           let focusedRef,
-           CFGetTypeID(focusedRef) == AXUIElementGetTypeID() {
-            let axWin = unsafeDowncast(focusedRef, to: AXUIElement.self)
-            if let wid = PrivateAPIs.windowID(for: axWin) {
-                return wid
-            }
+        var value: CFTypeRef?
+        let err = AXUIElementCopyAttributeValue(appEl, kAXWindowsAttribute as CFString, &value)
+        guard err == .success, let axWindows = value as? [AXUIElement] else {
+            return result
         }
 
-        var mainRef: CFTypeRef?
-        if AXUIElementCopyAttributeValue(appEl, kAXMainWindowAttribute as CFString, &mainRef) == .success,
-           let mainRef,
-           CFGetTypeID(mainRef) == AXUIElementGetTypeID() {
-            let axWin = unsafeDowncast(mainRef, to: AXUIElement.self)
-            if let wid = PrivateAPIs.windowID(for: axWin) {
-                return wid
+        let attrArray = Self.batchedWindowAttributes as CFArray
+        for axWin in axWindows {
+            guard let wid = PrivateAPIs.windowID(for: axWin) else { continue }
+            result.seenIDs.insert(wid)
+
+            AXUIElementSetMessagingTimeout(axWin, 0.06)
+            let attrs = readBatchedAttributes(axWin, attrArray: attrArray)
+
+            let cg = cgByID[wid]
+            let layer = cg?.layer ?? 0
+            let alpha = cg?.alpha ?? 1.0
+            let bounds = (attrs.frame.width > 1 && attrs.frame.height > 1) ? attrs.frame : (cg?.bounds ?? .zero)
+            let winSpaces = hasSpaceAPI ? PrivateAPIs.spaceIDs(for: wid) : []
+            let onActiveSpace: Bool
+            if hasSpaceAPI && !activeSpaces.isEmpty {
+                onActiveSpace = !winSpaces.isDisjoint(with: activeSpaces)
+            } else {
+                onActiveSpace = onScreenIDs.contains(wid) || (!attrs.isMinimized && !app.isHidden && attrs.isFullscreen)
             }
+
+            let candidate = WindowFilter.Candidate(
+                windowID: wid,
+                pid: pid,
+                ownerBundleID: app.bundleIdentifier,
+                isRegularApp: true,
+                layer: layer,
+                alpha: alpha,
+                bounds: bounds,
+                axRole: attrs.role,
+                axSubrole: attrs.subrole,
+                isMinimized: attrs.isMinimized,
+                isHidden: app.isHidden,
+                isOnActiveSpace: onActiveSpace
+            )
+
+            guard WindowFilter.shouldInclude(
+                candidate,
+                selfPID: selfPID,
+                includeMinimized: includeMinimized,
+                includeAllSpaces: includeAllSpaces
+            ) else {
+                result.rejectedIDs.insert(wid)
+                continue
+            }
+
+            let title = attrs.title.isEmpty ? (cg?.name ?? "") : attrs.title
+            let appName = app.localizedName ?? app.bundleIdentifier ?? "App"
+
+            let info = WindowInfo(
+                id: wid,
+                pid: pid,
+                appName: appName,
+                bundleIdentifier: app.bundleIdentifier,
+                title: title,
+                frame: bounds,
+                isMinimized: attrs.isMinimized,
+                isHidden: app.isHidden,
+                isOnActiveSpace: onActiveSpace,
+                isFullscreen: attrs.isFullscreen
+            )
+
+            result.windows.append(info)
+            result.axElements[wid] = axWin
+            result.zOrders[wid] = cg?.zOrder ?? Int.max
         }
 
-        return nil
+        return result
     }
 
-    // MARK: - AX Attribute Helpers
+    // MARK: - Batched AX Attribute Helpers
+
+    private struct BatchedWindowAttributes {
+        let role: String?
+        let subrole: String?
+        let title: String
+        let isMinimized: Bool
+        let isFullscreen: Bool
+        let frame: CGRect
+    }
+
+    private static func readBatchedAttributes(
+        _ element: AXUIElement,
+        attrArray: CFArray
+    ) -> BatchedWindowAttributes {
+        var valuesRef: CFArray?
+        let status = AXUIElementCopyMultipleAttributeValues(element, attrArray, [], &valuesRef)
+
+        if status == .success, let values = valuesRef as? [Any], values.count == 7 {
+            let role = values[0] as? String
+            let subrole = values[1] as? String
+            let title = (values[2] as? String) ?? ""
+            let isMinimized = (values[3] as? NSNumber)?.boolValue ?? false
+            let isFullscreen = (values[4] as? NSNumber)?.boolValue ?? false
+
+            var origin = CGPoint.zero
+            let posObj = values[5] as AnyObject
+            if CFGetTypeID(posObj) == AXValueGetTypeID() {
+                let axVal = unsafeDowncast(posObj, to: AXValue.self)
+                if AXValueGetType(axVal) == .cgPoint {
+                    AXValueGetValue(axVal, .cgPoint, &origin)
+                }
+            }
+
+            var size = CGSize.zero
+            let sizeObj = values[6] as AnyObject
+            if CFGetTypeID(sizeObj) == AXValueGetTypeID() {
+                let axVal = unsafeDowncast(sizeObj, to: AXValue.self)
+                if AXValueGetType(axVal) == .cgSize {
+                    AXValueGetValue(axVal, .cgSize, &size)
+                }
+            }
+
+            return BatchedWindowAttributes(
+                role: role,
+                subrole: subrole,
+                title: title,
+                isMinimized: isMinimized,
+                isFullscreen: isFullscreen,
+                frame: CGRect(origin: origin, size: size)
+            )
+        }
+
+        // Fallback to single attribute reads if batched call failed
+        return BatchedWindowAttributes(
+            role: stringAttribute(element, kAXRoleAttribute),
+            subrole: stringAttribute(element, kAXSubroleAttribute),
+            title: stringAttribute(element, kAXTitleAttribute) ?? "",
+            isMinimized: boolAttribute(element, kAXMinimizedAttribute) ?? false,
+            isFullscreen: boolAttribute(element, "AXFullScreen") ?? false,
+            frame: frameAttribute(element)
+        )
+    }
 
     private static func stringAttribute(_ element: AXUIElement, _ attribute: String) -> String? {
         var value: CFTypeRef?

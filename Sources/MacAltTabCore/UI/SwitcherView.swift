@@ -365,15 +365,13 @@ private struct WindowCardView: View {
                         .fill(Color.black.opacity(0.24))
 
                     if let thumb = item.thumbnail {
-                        GeometryReader { geo in
-                            Image(nsImage: thumb)
-                                .resizable()
-                                .interpolation(.high)
-                                .aspectRatio(contentMode: .fill)
-                                .frame(width: geo.size.width, height: geo.size.height, alignment: .top)
-                                .clipped()
-                        }
-                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        Image(nsImage: thumb)
+                            .resizable()
+                            .interpolation(.high)
+                            .aspectRatio(contentMode: .fill)
+                            .frame(width: cardSize.cardWidth - 18, height: cardSize.thumbnailHeight, alignment: .top)
+                            .clipped()
+                            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                     } else {
                         VStack(spacing: 6) {
                             Image(nsImage: item.appIcon)

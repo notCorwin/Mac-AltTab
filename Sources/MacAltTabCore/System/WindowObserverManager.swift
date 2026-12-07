@@ -18,6 +18,12 @@ public final class WindowObserverManager {
     /// Called whenever a regular window becomes focused so subscribers can proactively snapshot it.
     public var onWindowFocused: ((CGWindowID) -> Void)?
 
+    /// Called when the set or state of regular windows likely changed (for background cache refresh).
+    public var onWindowsChanged: (() -> Void)?
+
+    /// Called when a regular application terminates so cached per-PID resources (e.g. icons) can be evicted.
+    public var onAppTerminated: ((pid_t) -> Void)?
+
     public init(mruTracker: MRUTracker, discovery: WindowDiscovery) {
         self.mruTracker = mruTracker
         self.discovery = discovery
@@ -56,6 +62,7 @@ public final class WindowObserverManager {
                 Task { @MainActor [weak self] in
                     if isRegular {
                         self?.attachObserver(to: pid)
+                        self?.onWindowsChanged?()
                     }
                 }
             }
@@ -71,9 +78,21 @@ public final class WindowObserverManager {
                 let pid = app.processIdentifier
                 Task { @MainActor [weak self] in
                     self?.detachObserver(for: pid)
+                    self?.onAppTerminated?(pid)
+                    self?.onWindowsChanged?()
                 }
             }
         )
+
+        for name in [NSWorkspace.didHideApplicationNotification, NSWorkspace.didUnhideApplicationNotification] {
+            workspaceTokens.append(
+                nc.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                    Task { @MainActor [weak self] in
+                        self?.onWindowsChanged?()
+                    }
+                }
+            )
+        }
 
         refreshAllObservers()
     }
@@ -118,7 +137,17 @@ public final class WindowObserverManager {
             mruTracker.recordFocus(windowID: wid)
             onWindowFocused?(wid)
         }
+        onWindowsChanged?()
     }
+
+    private static let observedAXNotifications: [String] = [
+        kAXFocusedWindowChangedNotification,
+        kAXMainWindowChangedNotification,
+        kAXWindowCreatedNotification,
+        kAXWindowMiniaturizedNotification,
+        kAXWindowDeminiaturizedNotification,
+        kAXUIElementDestroyedNotification
+    ]
 
     private func attachObserver(to pid: pid_t) {
         guard AXIsProcessTrusted(), pid != selfPID, observers[pid] == nil else { return }
@@ -129,13 +158,7 @@ public final class WindowObserverManager {
         guard result == .success, let observer else { return }
 
         let appEl = AXUIElementCreateApplication(pid)
-        let notifications: [String] = [
-            kAXFocusedWindowChangedNotification,
-            kAXMainWindowChangedNotification,
-            kAXUIElementDestroyedNotification
-        ]
-
-        for name in notifications {
+        for name in Self.observedAXNotifications {
             AXObserverAddNotification(observer, appEl, name as CFString, refcon)
         }
 
@@ -151,12 +174,7 @@ public final class WindowObserverManager {
     private func detachObserver(for pid: pid_t) {
         guard let observer = observers.removeValue(forKey: pid) else { return }
         let appEl = AXUIElementCreateApplication(pid)
-        let notifications: [String] = [
-            kAXFocusedWindowChangedNotification,
-            kAXMainWindowChangedNotification,
-            kAXUIElementDestroyedNotification
-        ]
-        for name in notifications {
+        for name in Self.observedAXNotifications {
             AXObserverRemoveNotification(observer, appEl, name as CFString)
         }
         CFRunLoopRemoveSource(
@@ -180,6 +198,7 @@ public final class WindowObserverManager {
                 mruTracker.remove(windowID: wid)
             }
         }
+        onWindowsChanged?()
     }
 }
 
