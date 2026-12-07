@@ -230,6 +230,7 @@ public enum LatencyBenchmark {
                 onScreenWindowIDs: Set(allIDs),
                 activeWindowID: activeID,
                 windowSizes: windowSizes,
+                stageManagerOffStageIDs: snapshot.stageManagerOffStageWindowIDs,
                 activeFreshnessMs: 0,
                 backgroundFreshnessMs: 0,
                 onBatchUpdate: { _ in }
@@ -295,6 +296,7 @@ public enum LatencyBenchmark {
                     thumbnailProvider.preCaptureOnModifierDown(
                         windowIDs: preIDs,
                         windowSizes: windowSizes,
+                        stageManagerOffStageIDs: snapshot.stageManagerOffStageWindowIDs,
                         minIntervalMs: 0,
                         freshnessMs: 0
                     )
@@ -361,6 +363,7 @@ public enum LatencyBenchmark {
                     onScreenWindowIDs: fast.onScreenWindowIDs,
                     activeWindowID: targetActive,
                     windowSizes: windowSizes,
+                    stageManagerOffStageIDs: fast.stageManagerOffStageWindowIDs,
                     activeFreshnessMs: activeFresh,
                     backgroundFreshnessMs: bgFresh,
                     onBatchUpdate: { updates in

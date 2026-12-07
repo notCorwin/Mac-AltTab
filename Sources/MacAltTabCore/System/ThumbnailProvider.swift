@@ -494,9 +494,13 @@ public enum ThumbnailQuality {
 public final class ThumbnailProvider {
     private var cache: [CGWindowID: NSImage] = [:]
     private var lastCapturedNs: [CGWindowID: UInt64] = [:]
-    /// Windows detected as currently off-stage (e.g. shrunk into macOS Stage Manager sidebar strip)
-    /// whose full-resolution cached thumbnails should be preserved without wasting WindowServer IPC.
-    private var offStageWindowIDs = Set<CGWindowID>()
+    /// Windows currently parked in the macOS Stage Manager sidebar strip according to WindowDiscovery.
+    private var liveStageManagerOffStageIDs = Set<CGWindowID>()
+    /// Windows detected during capture as shrunken Stage Manager sidebar miniatures whose
+    /// full-resolution cached thumbnails (or clean icon fallbacks) must never be overwritten by tilted strip captures.
+    private var detectedStageManagerOffStageIDs = Set<CGWindowID>()
+    /// Windows temporarily unavailable from WindowServer (e.g. minimized or off-Space) whose cached thumbnails should be preserved.
+    private var unavailableWindowIDs = Set<CGWindowID>()
     /// Cooldown for windows whose capture repeatedly yields blank placeholders (e.g., empty solid-color notes)
     /// so we never trigger slow ScreenCaptureKit retries on every Cmd+Tab.
     private var blankCooldownUntilNs: [CGWindowID: UInt64] = [:]
@@ -521,9 +525,34 @@ public final class ThumbnailProvider {
         return Double(now - ts) / 1_000_000.0 <= maxAgeMs
     }
 
+    /// Updates the live set of windows currently parked in the macOS Stage Manager sidebar strip.
+    public func updateStageManagerOffStage(_ ids: Set<CGWindowID>) {
+        liveStageManagerOffStageIDs = ids
+    }
+
+    /// Returns whether a window should be skipped to avoid capturing a shrunken/tilted Stage Manager sidebar miniature.
+    /// When SkyLight `CGSHWCaptureWindowList` with `.fullSize` (`1 << 19`) is available, Stage Manager sidebar
+    /// windows can be captured flat and full-size directly, so we only skip if a live capture was actually shrunken.
+    public func shouldSkipStageManagerCapture(
+        _ windowID: CGWindowID,
+        supportsFullSizeCapture: Bool = PrivateAPIs.supportsSkyLightFullSizeCapture
+    ) -> Bool {
+        if detectedStageManagerOffStageIDs.contains(windowID) {
+            return true
+        }
+        return !supportsFullSizeCapture && liveStageManagerOffStageIDs.contains(windowID)
+    }
+
+    /// Returns whether a window is currently known to be parked in the Stage Manager sidebar strip.
+    public func isStageManagerOffStage(_ windowID: CGWindowID) -> Bool {
+        liveStageManagerOffStageIDs.contains(windowID) || detectedStageManagerOffStageIDs.contains(windowID)
+    }
+
     /// Marks a window as actively on-stage (e.g., when it receives focus), clearing any off-stage/blank cooldowns.
     public func markWindowActive(_ windowID: CGWindowID) {
-        offStageWindowIDs.remove(windowID)
+        liveStageManagerOffStageIDs.remove(windowID)
+        detectedStageManagerOffStageIDs.remove(windowID)
+        unavailableWindowIDs.remove(windowID)
         blankCooldownUntilNs.removeValue(forKey: windowID)
     }
 
@@ -537,7 +566,9 @@ public final class ThumbnailProvider {
     public func invalidate(windowID: CGWindowID) {
         cache.removeValue(forKey: windowID)
         lastCapturedNs.removeValue(forKey: windowID)
-        offStageWindowIDs.remove(windowID)
+        liveStageManagerOffStageIDs.remove(windowID)
+        detectedStageManagerOffStageIDs.remove(windowID)
+        unavailableWindowIDs.remove(windowID)
         blankCooldownUntilNs.removeValue(forKey: windowID)
         lruOrder.removeAll { $0 == windowID }
     }
@@ -545,7 +576,9 @@ public final class ThumbnailProvider {
     public func clearCache() {
         cache.removeAll()
         lastCapturedNs.removeAll()
-        offStageWindowIDs.removeAll()
+        liveStageManagerOffStageIDs.removeAll()
+        detectedStageManagerOffStageIDs.removeAll()
+        unavailableWindowIDs.removeAll()
         blankCooldownUntilNs.removeAll()
         lruOrder.removeAll()
     }
@@ -560,9 +593,13 @@ public final class ThumbnailProvider {
     public func preCaptureOnModifierDown(
         windowIDs: [CGWindowID],
         windowSizes: [CGWindowID: CGSize] = [:],
+        stageManagerOffStageIDs: Set<CGWindowID>? = nil,
         minIntervalMs: Double = 150,
         freshnessMs: Double = 220
     ) {
+        if let stageManagerOffStageIDs {
+            updateStageManagerOffStage(stageManagerOffStageIDs)
+        }
         guard !isCaptureBlocked, CGPreflightScreenCaptureAccess(), !windowIDs.isEmpty else {
             return
         }
@@ -572,9 +609,13 @@ public final class ThumbnailProvider {
             return
         }
 
-        // Skip known Stage Manager off-stage windows (with cached full-res thumbnails) and blank-cooldown windows
+        // Never capture Stage Manager sidebar strip windows (3D-tilted miniatures),
+        // and skip already-cached unavailable windows or blank-cooldown windows.
         let stale = windowIDs.filter { wid in
-            if offStageWindowIDs.contains(wid) && cache[wid] != nil {
+            if shouldSkipStageManagerCapture(wid) {
+                return false
+            }
+            if unavailableWindowIDs.contains(wid) && cache[wid] != nil {
                 return false
             }
             if isInBlankCooldown(wid, nowNs: now) {
@@ -591,8 +632,8 @@ public final class ThumbnailProvider {
             _ = await self.captureHardwareBatch(
                 windowIDs: stale,
                 windowSizes: windowSizes,
-                targetWidth: 560,
-                targetHeight: 350,
+                targetWidth: 640,
+                targetHeight: 400,
                 onBatchUpdate: nil
             )
         }
@@ -605,10 +646,12 @@ public final class ThumbnailProvider {
         expectedSize: CGSize? = nil,
         delayMs: Int = 260
     ) {
-        guard !isCaptureBlocked, CGPreflightScreenCaptureAccess(), windowID != kCGNullWindowID else {
+        guard !isCaptureBlocked,
+              CGPreflightScreenCaptureAccess(),
+              windowID != kCGNullWindowID,
+              !shouldSkipStageManagerCapture(windowID) else {
             return
         }
-        offStageWindowIDs.remove(windowID)
         let sizes: [CGWindowID: CGSize] = expectedSize.map { [windowID: $0] } ?? [:]
 
         if delayMs == 0 {
@@ -617,15 +660,18 @@ public final class ThumbnailProvider {
                 let captured = await self.captureHardwareBatch(
                     windowIDs: [windowID],
                     windowSizes: sizes,
-                    targetWidth: 560,
-                    targetHeight: 350,
+                    targetWidth: 640,
+                    targetHeight: 400,
                     onBatchUpdate: nil
                 )
-                if captured.isEmpty && !self.isCaptureBlocked {
+                if captured.isEmpty
+                    && !PrivateAPIs.supportsSkyLightFullSizeCapture
+                    && !self.isCaptureBlocked
+                    && !self.isStageManagerOffStage(windowID) {
                     await self.captureSCKBatch(
                         windowIDs: [windowID],
-                        targetWidth: 560,
-                        targetHeight: 350,
+                        targetWidth: 640,
+                        targetHeight: 400,
                         onBatchUpdate: nil
                     )
                 }
@@ -636,19 +682,23 @@ public final class ThumbnailProvider {
         proactiveTask?.cancel()
         proactiveTask = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(delayMs))
-            guard !Task.isCancelled, let self else { return }
+            guard !Task.isCancelled, let self, !self.shouldSkipStageManagerCapture(windowID) else { return }
             let captured = await self.captureHardwareBatch(
                 windowIDs: [windowID],
                 windowSizes: sizes,
-                targetWidth: 560,
-                targetHeight: 350,
+                targetWidth: 640,
+                targetHeight: 400,
                 onBatchUpdate: nil
             )
-            if captured.isEmpty && !Task.isCancelled && !self.isCaptureBlocked {
+            if captured.isEmpty
+                && !Task.isCancelled
+                && !PrivateAPIs.supportsSkyLightFullSizeCapture
+                && !self.isCaptureBlocked
+                && !self.isStageManagerOffStage(windowID) {
                 await self.captureSCKBatch(
                     windowIDs: [windowID],
-                    targetWidth: 560,
-                    targetHeight: 350,
+                    targetWidth: 640,
+                    targetHeight: 400,
                     onBatchUpdate: nil
                 )
             }
@@ -656,26 +706,41 @@ public final class ThumbnailProvider {
     }
 
     /// Warms the cache in the background for a set of windows (e.g., on app launch).
-    public func warmUp(windowIDs: [CGWindowID], windowSizes: [CGWindowID: CGSize] = [:]) {
+    public func warmUp(
+        windowIDs: [CGWindowID],
+        windowSizes: [CGWindowID: CGSize] = [:],
+        stageManagerOffStageIDs: Set<CGWindowID>? = nil
+    ) {
+        if let stageManagerOffStageIDs {
+            updateStageManagerOffStage(stageManagerOffStageIDs)
+        }
         guard !isCaptureBlocked, CGPreflightScreenCaptureAccess(), !windowIDs.isEmpty else {
             return
         }
+        let eligibleIDs = windowIDs.filter { !shouldSkipStageManagerCapture($0) }
+        guard !eligibleIDs.isEmpty else { return }
+
         Task { [weak self] in
             guard let self else { return }
             let hwCaptured = await self.captureHardwareBatch(
-                windowIDs: windowIDs,
+                windowIDs: eligibleIDs,
                 windowSizes: windowSizes,
-                targetWidth: 560,
-                targetHeight: 350,
+                targetWidth: 640,
+                targetHeight: 400,
                 onBatchUpdate: nil
             )
+            guard !PrivateAPIs.supportsSkyLightFullSizeCapture else { return }
             let hwCapturedIDs = Set(hwCaptured.keys)
-            let missing = windowIDs.filter { !hwCapturedIDs.contains($0) && self.cache[$0] == nil }
+            let missing = eligibleIDs.filter {
+                !hwCapturedIDs.contains($0)
+                    && self.cache[$0] == nil
+                    && !self.isStageManagerOffStage($0)
+            }
             if !missing.isEmpty && !self.isCaptureBlocked {
                 await self.captureSCKBatch(
                     windowIDs: missing,
-                    targetWidth: 560,
-                    targetHeight: 350,
+                    targetWidth: 640,
+                    targetHeight: 400,
                     onBatchUpdate: nil
                 )
             }
@@ -683,23 +748,26 @@ public final class ThumbnailProvider {
     }
 
     /// Ultra-fast hybrid thumbnail refresh for an active switcher session:
-    /// - Skips already-fresh windows (e.g. from modifier-down pre-capture or background freshness keeper)
-    ///   and known Stage Manager off-stage / minimized / hidden windows that already have valid full-res caches.
-    /// - Captures remaining stale on-stage / uncached windows via direct WindowServer capture (~5ms/win),
-    ///   processes them in parallel, and delivers all updates in ONE batched callback.
-    /// - Falls back asynchronously to ScreenCaptureKit only for genuinely uncached windows that fast capture missed.
+    /// - Uses SkyLight `CGSHWCaptureWindowList` with `fullSize` (`1 << 19`) to capture flat, un-skewed
+    ///   thumbnails for active, Stage Manager sidebar, minimized, and off-Space windows directly without
+    ///   spinning up ScreenCaptureKit (`replayd`).
+    /// - Falls back to ScreenCaptureKit only if SkyLight hardware capture is unavailable on the host OS.
     public func refreshThumbnailsBatch(
         for windowIDs: [CGWindowID],
         onScreenWindowIDs: Set<CGWindowID>,
         activeWindowID: CGWindowID? = nil,
         windowSizes: [CGWindowID: CGSize] = [:],
+        stageManagerOffStageIDs: Set<CGWindowID>? = nil,
         activeFreshnessMs: Double = 250,
         backgroundFreshnessMs: Double = 1500,
-        targetWidth: Int = 560,
-        targetHeight: Int = 350,
+        targetWidth: Int = 640,
+        targetHeight: Int = 400,
         onBatchUpdate: @escaping @MainActor ([CGWindowID: NSImage]) -> Void,
         onComplete: (@MainActor (ThumbnailRefreshStats) -> Void)? = nil
     ) -> Task<Void, Never> {
+        if let stageManagerOffStageIDs {
+            updateStageManagerOffStage(stageManagerOffStageIDs)
+        }
         guard !isCaptureBlocked, CGPreflightScreenCaptureAccess(), !windowIDs.isEmpty else {
             onComplete?(ThumbnailRefreshStats(
                 totalWindows: windowIDs.count,
@@ -711,14 +779,19 @@ public final class ThumbnailProvider {
             return Task {}
         }
 
-        if let activeWindowID {
-            offStageWindowIDs.remove(activeWindowID)
+        if let activeWindowID, !(stageManagerOffStageIDs?.contains(activeWindowID) ?? false) {
+            liveStageManagerOffStageIDs.remove(activeWindowID)
+            detectedStageManagerOffStageIDs.remove(activeWindowID)
+            unavailableWindowIDs.remove(activeWindowID)
         }
 
         let now = DispatchTime.now().uptimeNanoseconds
         var urgentIDs: [CGWindowID] = []
         urgentIDs.reserveCapacity(windowIDs.count)
         for wid in windowIDs {
+            if shouldSkipStageManagerCapture(wid) {
+                continue
+            }
             if isInBlankCooldown(wid, nowNs: now) {
                 continue
             }
@@ -729,7 +802,7 @@ public final class ThumbnailProvider {
                 if !isFresh(wid, maxAgeMs: activeFreshnessMs) {
                     urgentIDs.append(wid)
                 }
-            } else if onScreenWindowIDs.contains(wid) && !offStageWindowIDs.contains(wid) {
+            } else if onScreenWindowIDs.contains(wid) && !unavailableWindowIDs.contains(wid) {
                 if !isFresh(wid, maxAgeMs: backgroundFreshnessMs) {
                     urgentIDs.append(wid)
                 }
@@ -764,10 +837,24 @@ public final class ThumbnailProvider {
 
                 let hwCapturedIDs = Set(hwUpdates.keys)
                 let hwCount = hwCapturedIDs.count
+                // When SkyLight full-size capture is active, never fall back to ScreenCaptureKit:
+                // SCK returns skewed Stage Manager thumbnails and triggers persistent replayd privacy indicators.
+                if PrivateAPIs.supportsSkyLightFullSizeCapture {
+                    onComplete?(ThumbnailRefreshStats(
+                        totalWindows: windowIDs.count,
+                        alreadyFreshCount: alreadyFreshCount,
+                        hwCapturedCount: hwCount,
+                        sckFallbackCount: 0,
+                        usedHardwareCapture: true
+                    ))
+                    return
+                }
+
                 let nowAfterHW = DispatchTime.now().uptimeNanoseconds
                 let missingUncached = urgentIDs.filter {
                     !hwCapturedIDs.contains($0)
                         && self.cache[$0] == nil
+                        && !self.isStageManagerOffStage($0)
                         && !self.isInBlankCooldown($0, nowNs: nowAfterHW)
                 }
                 if missingUncached.isEmpty {
@@ -855,20 +942,20 @@ public final class ThumbnailProvider {
             (id: wid, expectedSize: windowSizes[wid])
         }
 
-        let (processedCGs, detectedOffStage, detectedBlank): ([CGWindowID: CGImage], Set<CGWindowID>, Set<CGWindowID>) = await Task.detached(priority: .userInitiated) {
-            if Task.isCancelled { return ([:], [], []) }
-            let (rawMap, offStage) = PrivateAPIs.captureWindowsFast(windows: requests)
+        let (processedCGs, detectedStageManagerOffStage, detectedUnavailable, detectedBlank): ([CGWindowID: CGImage], Set<CGWindowID>, Set<CGWindowID>, Set<CGWindowID>) = await Task.detached(priority: .userInitiated) {
+            if Task.isCancelled { return ([:], [], [], []) }
+            let (rawMap, stageManagerOffStage, unavailable) = PrivateAPIs.captureWindowsFast(windows: requests)
             if rawMap.isEmpty || Task.isCancelled {
-                return ([:], offStage, [])
+                return ([:], stageManagerOffStage, unavailable, [])
             }
 
             let pairs = Array(rawMap)
             if pairs.count == 1 {
                 let (wid, raw) = pairs[0]
                 if let img = ThumbnailQuality.processThumbnail(raw, maxWidth: targetWidth, maxHeight: targetHeight) {
-                    return ([wid: img], offStage, [])
+                    return ([wid: img], stageManagerOffStage, unavailable, [])
                 }
-                return ([:], offStage, [wid])
+                return ([:], stageManagerOffStage, unavailable, [wid])
             }
 
             final class ProcessedSlots: @unchecked Sendable {
@@ -892,14 +979,17 @@ public final class ThumbnailProvider {
                     blank.insert(wid)
                 }
             }
-            return (out, offStage, blank)
+            return (out, stageManagerOffStage, unavailable, blank)
         }.value
 
         guard !Task.isCancelled else { return [:] }
 
         let now = DispatchTime.now().uptimeNanoseconds
-        for wid in detectedOffStage {
-            offStageWindowIDs.insert(wid)
+        for wid in detectedStageManagerOffStage {
+            detectedStageManagerOffStageIDs.insert(wid)
+        }
+        for wid in detectedUnavailable {
+            unavailableWindowIDs.insert(wid)
         }
         // Apply 5s cooldown for windows whose live WindowServer surface is a blank placeholder
         // so we never trigger redundant SCK retries on every Cmd+Tab.
@@ -912,7 +1002,8 @@ public final class ThumbnailProvider {
         var nsImages: [CGWindowID: NSImage] = [:]
         nsImages.reserveCapacity(processedCGs.count)
         for (wid, cgImg) in processedCGs {
-            offStageWindowIDs.remove(wid)
+            detectedStageManagerOffStageIDs.remove(wid)
+            unavailableWindowIDs.remove(wid)
             blankCooldownUntilNs.removeValue(forKey: wid)
             let image = NSImage(cgImage: cgImg, size: NSSize(width: cgImg.width, height: cgImg.height))
             store(image, for: wid, capturedAtNs: now)

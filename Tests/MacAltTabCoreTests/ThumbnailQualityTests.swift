@@ -258,4 +258,77 @@ struct ThumbnailQualityTests {
             #expect(processedGhostty.height == 350)
         }
     }
+
+    @Test("Detects Stage Manager sidebar strip bounds without false positives on active windows")
+    func detectsStageManagerStripBounds() {
+        let stripRects = [
+            CGRect(x: -262, y: 258, width: 191, height: 164),
+            CGRect(x: -262, y: 602, width: 191, height: 152),
+            CGRect(x: 16, y: 420, width: 188, height: 146)
+        ]
+
+        // Exact twin matches (auto-hidden negative X and visible sidebar X)
+        #expect(WindowDiscovery.isStageManagerStripBounds(
+            CGRect(x: -262, y: 602, width: 191, height: 152),
+            logicalSize: CGSize(width: 1710, height: 1008),
+            stripRects: stripRects
+        ))
+        #expect(WindowDiscovery.isStageManagerStripBounds(
+            CGRect(x: 16, y: 420, width: 188, height: 146),
+            logicalSize: nil,
+            stripRects: stripRects
+        ))
+
+        // Stacked secondary window shrunken far below its logical AX size
+        #expect(WindowDiscovery.isStageManagerStripBounds(
+            CGRect(x: -248, y: 614, width: 180, height: 144),
+            logicalSize: CGSize(width: 1280, height: 833),
+            stripRects: stripRects
+        ))
+
+        // Active full-size on-stage window must NOT be flagged
+        #expect(!WindowDiscovery.isStageManagerStripBounds(
+            CGRect(x: 0, y: 44, width: 1710, height: 1008),
+            logicalSize: CGSize(width: 1710, height: 1008),
+            stripRects: stripRects
+        ))
+
+        // No Stage Manager strip rects present -> never flagged
+        #expect(!WindowDiscovery.isStageManagerStripBounds(
+            CGRect(x: 16, y: 420, width: 188, height: 146),
+            logicalSize: CGSize(width: 1280, height: 833),
+            stripRects: []
+        ))
+    }
+
+    @Test("SkyLight full-size capture options include ignoreGlobalClipShape, bestResolution, and fullSize (Stage Manager flat)")
+    func skyLightFullSizeCaptureOptionsIncludeStageManagerFix() {
+        let opts = PrivateAPIs.skyLightFullSizeCaptureOptions
+        #expect((opts & (1 << 11)) != 0) // ignoreGlobalClipShape
+        #expect((opts & (1 << 8)) != 0)  // bestResolution
+        #expect((opts & (1 << 19)) != 0) // fullSize (bypasses Stage Manager 3D skew)
+    }
+
+    @Test("ThumbnailProvider allows Stage Manager capture with SkyLight fullSize and skips without it")
+    @MainActor
+    func thumbnailProviderStageManagerCapturePolicy() {
+        let provider = ThumbnailProvider()
+        let offStageID: CGWindowID = 90001
+        let onStageID: CGWindowID = 90002
+
+        provider.updateStageManagerOffStage([offStageID])
+        #expect(provider.isStageManagerOffStage(offStageID))
+        #expect(!provider.isStageManagerOffStage(onStageID))
+
+        // With SkyLight fullSize (1 << 19), Stage Manager sidebar windows are captured flat and full-size
+        #expect(!provider.shouldSkipStageManagerCapture(offStageID, supportsFullSizeCapture: true))
+        // Without SkyLight fullSize, Stage Manager sidebar windows are skipped to prevent tilted captures
+        #expect(provider.shouldSkipStageManagerCapture(offStageID, supportsFullSizeCapture: false))
+        #expect(!provider.shouldSkipStageManagerCapture(onStageID, supportsFullSizeCapture: false))
+
+        // Focusing the window brings it back on-stage and clears off-stage state
+        provider.markWindowActive(offStageID)
+        #expect(!provider.isStageManagerOffStage(offStageID))
+        #expect(!provider.shouldSkipStageManagerCapture(offStageID, supportsFullSizeCapture: false))
+    }
 }

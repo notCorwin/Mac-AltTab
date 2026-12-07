@@ -116,10 +116,7 @@ public final class AppCoordinator {
             )
             let uniquePIDs = Array(Set(seeded.map(\.pid)))
             self.warmIconsAsync(for: uniquePIDs)
-            if self.preferences.showThumbnails {
-                let sizes = Dictionary(uniqueKeysWithValues: seeded.map { ($0.id, $0.frame.size) })
-                self.thumbnailProvider.warmUp(windowIDs: seeded.map(\.id), windowSizes: sizes)
-            }
+            self.thumbnailProvider.updateStageManagerOffStage(initial.stageManagerOffStageWindowIDs)
         }
 
         if permissions.hasAccessibility {
@@ -170,17 +167,9 @@ public final class AppCoordinator {
             self?.handleTriggerModifierDown()
         }
 
-        observerManager.onWindowBlurred = { [weak self] wid in
-            guard let self, self.preferences.showThumbnails, !self.session.isActive else { return }
-            let size = self.cachedSnapshot?.windows.first(where: { $0.id == wid })?.frame.size
-            self.thumbnailProvider.scheduleProactiveCapture(for: wid, expectedSize: size, delayMs: 0)
-        }
-
         observerManager.onWindowFocused = { [weak self] wid in
-            guard let self, self.preferences.showThumbnails, !self.session.isActive else { return }
+            guard let self, !self.session.isActive else { return }
             self.thumbnailProvider.markWindowActive(wid)
-            let size = self.cachedSnapshot?.windows.first(where: { $0.id == wid })?.frame.size
-            self.thumbnailProvider.scheduleProactiveCapture(for: wid, expectedSize: size)
         }
 
         observerManager.onWindowsChanged = { [weak self] in
@@ -330,11 +319,12 @@ public final class AppCoordinator {
         beginSession(direction: .forward, eventTimestampNs: DispatchTime.now().uptimeNanoseconds)
     }
 
-    /// Speculative pre-capture & pre-reconcile when the user presses Command (or Option) ~30-150ms before Tab.
+    /// Speculative metadata-only pre-reconcile when the user presses Command (or Option) ~30-150ms before Tab.
+    /// Intentionally performs ZERO screen capture so routine Cmd+C/V/S shortcuts never trigger macOS privacy indicators.
     private func handleTriggerModifierDown() {
         guard !session.isActive else { return }
 
-        // 1. Pre-reconcile CGWindowList off the main thread so Cmd+Tab can skip synchronous WindowServer IPC
+        // Pre-reconcile CGWindowList off the main thread so Cmd+Tab can skip synchronous WindowServer IPC
         let now = DispatchTime.now().uptimeNanoseconds
         if preReconciledAtNs == 0 || Double(now - preReconciledAtNs) / 1_000_000.0 >= 120 {
             preReconcileTask?.cancel()
@@ -353,35 +343,18 @@ public final class AppCoordinator {
                 guard !Task.isCancelled, !self.session.isActive else { return }
                 self.preReconciledSnapshot = reconciled
                 self.preReconciledAtNs = DispatchTime.now().uptimeNanoseconds
+                self.thumbnailProvider.updateStageManagerOffStage(reconciled.stageManagerOffStageWindowIDs)
             }
         }
-
-        // 2. Pre-capture stale on-stage windows (~5ms) so thumbnails are already fresh before Tab hits
-        guard preferences.showThumbnails else { return }
-        var targetIDs: [CGWindowID] = []
-        var sizes: [CGWindowID: CGSize] = [:]
-        if let snapshot = preReconciledSnapshot ?? cachedSnapshot {
-            for win in snapshot.windows {
-                sizes[win.id] = win.frame.size
-                if snapshot.onScreenWindowIDs.contains(win.id) {
-                    targetIDs.append(win.id)
-                }
-            }
-        }
-        if let head = mruTracker.snapshot.first, !targetIDs.contains(head) {
-            targetIDs.insert(head, at: 0)
-        }
-        guard !targetIDs.isEmpty else { return }
-        thumbnailProvider.preCaptureOnModifierDown(windowIDs: targetIDs, windowSizes: sizes)
     }
 
-    /// Keeps the reconciled window list and on-stage thumbnails continuously warm off the main thread
-    /// while the switcher is closed so rapid Cmd+Tab finishes refreshing all thumbnails well under 16ms.
+    /// Keeps the reconciled window list metadata continuously warm off the main thread while the switcher is closed.
+    /// Performs ZERO pixel/screen capture in the background so macOS never shows a persistent recording indicator.
     private func startBackgroundFreshnessKeeper() {
         backgroundFreshnessTask?.cancel()
         backgroundFreshnessTask = Task { [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(for: .milliseconds(500))
+                try? await Task.sleep(for: .milliseconds(1000))
                 guard !Task.isCancelled, let self else { break }
                 guard !self.session.isActive, let cached = self.cachedSnapshot else {
                     continue
@@ -396,23 +369,7 @@ public final class AppCoordinator {
                 guard !Task.isCancelled, !self.session.isActive else { continue }
                 self.preReconciledSnapshot = reconciled
                 self.preReconciledAtNs = DispatchTime.now().uptimeNanoseconds
-
-                guard self.preferences.showThumbnails else { continue }
-                var onScreen: [CGWindowID] = []
-                var sizes: [CGWindowID: CGSize] = [:]
-                for win in reconciled.windows {
-                    sizes[win.id] = win.frame.size
-                    if reconciled.onScreenWindowIDs.contains(win.id) {
-                        onScreen.append(win.id)
-                    }
-                }
-                guard !onScreen.isEmpty else { continue }
-                self.thumbnailProvider.preCaptureOnModifierDown(
-                    windowIDs: onScreen,
-                    windowSizes: sizes,
-                    minIntervalMs: 450,
-                    freshnessMs: 480
-                )
+                self.thumbnailProvider.updateStageManagerOffStage(reconciled.stageManagerOffStageWindowIDs)
             }
         }
     }
@@ -422,12 +379,12 @@ public final class AppCoordinator {
         preReconcileTask?.cancel()
         preReconcileTask = nil
 
-        // Fast path: reuse a freshly pre-reconciled snapshot from modifier-down or background keeper (<650ms old)
+        // Fast path: reuse a freshly pre-reconciled snapshot from modifier-down or background keeper (<1200ms old)
         // in <0.1ms (invalidated immediately on any window/app event), or perform a single-call live fastReconcile (~1.5ms).
         let fast: DiscoveredWindows
         if let pre = preReconciledSnapshot,
            preReconciledAtNs > 0,
-           Double(beginStartNs - preReconciledAtNs) / 1_000_000.0 <= 650 {
+           Double(beginStartNs - preReconciledAtNs) / 1_000_000.0 <= 1200 {
             fast = pre
         } else {
             fast = discovery.fastReconcile(
@@ -502,6 +459,7 @@ public final class AppCoordinator {
                 onScreenWindowIDs: onScreenIDs,
                 activeWindowID: activeID,
                 windowSizes: windowSizes,
+                stageManagerOffStageIDs: fast.stageManagerOffStageWindowIDs,
                 activeFreshnessMs: 600,
                 backgroundFreshnessMs: 1800,
                 onBatchUpdate: { [weak self] updates in
@@ -543,6 +501,7 @@ public final class AppCoordinator {
 
     private func reconcileActiveSession(with refreshed: DiscoveredWindows) {
         cachedSnapshot = refreshed
+        thumbnailProvider.updateStageManagerOffStage(refreshed.stageManagerOffStageWindowIDs)
         guard session.isActive else { return }
 
         cachedAXElements = refreshed.axElements
@@ -616,6 +575,7 @@ public final class AppCoordinator {
                     onScreenWindowIDs: refreshed.onScreenWindowIDs,
                     activeWindowID: nil,
                     windowSizes: windowSizes,
+                    stageManagerOffStageIDs: refreshed.stageManagerOffStageWindowIDs,
                     activeFreshnessMs: 250,
                     backgroundFreshnessMs: 1500,
                     onBatchUpdate: { [weak self] updates in
@@ -641,6 +601,7 @@ public final class AppCoordinator {
             )
             guard !Task.isCancelled else { return }
             self.cachedSnapshot = snapshot
+            self.thumbnailProvider.updateStageManagerOffStage(snapshot.stageManagerOffStageWindowIDs)
             let uniquePIDs = Array(Set(snapshot.windows.map(\.pid)))
             self.warmIconsAsync(for: uniquePIDs)
         }
@@ -664,10 +625,7 @@ public final class AppCoordinator {
         mruTracker.recordFocus(windowID: target.id)
         focusController.focus(window: target, axElement: axElement)
 
-        if preferences.showThumbnails {
-            thumbnailProvider.markWindowActive(target.id)
-            thumbnailProvider.scheduleProactiveCapture(for: target.id, expectedSize: target.frame.size, delayMs: 320)
-        }
+        thumbnailProvider.markWindowActive(target.id)
         scheduleBackgroundDiscoveryRefresh(delayMs: 180)
     }
 

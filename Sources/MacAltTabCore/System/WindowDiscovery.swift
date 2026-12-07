@@ -9,19 +9,22 @@ public struct DiscoveredWindows: @unchecked Sendable {
     public let activeWindowID: CGWindowID?
     public let rejectedWindowIDs: Set<CGWindowID>
     public let onScreenWindowIDs: Set<CGWindowID>
+    public let stageManagerOffStageWindowIDs: Set<CGWindowID>
 
     public init(
         windows: [WindowInfo],
         axElements: [CGWindowID: AXUIElement],
         activeWindowID: CGWindowID?,
         rejectedWindowIDs: Set<CGWindowID> = [],
-        onScreenWindowIDs: Set<CGWindowID> = []
+        onScreenWindowIDs: Set<CGWindowID> = [],
+        stageManagerOffStageWindowIDs: Set<CGWindowID> = []
     ) {
         self.windows = windows
         self.axElements = axElements
         self.activeWindowID = activeWindowID
         self.rejectedWindowIDs = rejectedWindowIDs
         self.onScreenWindowIDs = onScreenWindowIDs
+        self.stageManagerOffStageWindowIDs = stageManagerOffStageWindowIDs
     }
 }
 
@@ -52,6 +55,7 @@ public final class WindowDiscovery: @unchecked Sendable {
         var zOrders: [CGWindowID: Int] = [:]
         var seenIDs: Set<CGWindowID> = []
         var rejectedIDs: Set<CGWindowID> = []
+        var stageManagerOffStageIDs: Set<CGWindowID> = []
     }
 
     private final class ConcurrentResults: @unchecked Sendable {
@@ -217,11 +221,39 @@ public final class WindowDiscovery: @unchecked Sendable {
         }
     }
 
+    /// Detects whether a window's WindowServer `CGWindowBounds` represents a shrunken 3D-tilted
+    /// macOS Stage Manager sidebar strip miniature rather than an on-stage window.
+    public static func isStageManagerStripBounds(
+        _ cgBounds: CGRect,
+        logicalSize: CGSize?,
+        stripRects: [CGRect]
+    ) -> Bool {
+        guard !stripRects.isEmpty, cgBounds.width > 1, cgBounds.height > 1 else {
+            return false
+        }
+        // 1. Exact twin match against a live WindowManager Stage Manager strip item (visible or auto-hidden).
+        for strip in stripRects {
+            if abs(cgBounds.minX - strip.minX) <= 4
+                && abs(cgBounds.minY - strip.minY) <= 4
+                && abs(cgBounds.width - strip.width) <= 4
+                && abs(cgBounds.height - strip.height) <= 4 {
+                return true
+            }
+        }
+        // 2. Stacked secondary window inside a Stage Manager strip group (shrunken far below logical AX size).
+        if let logicalSize, logicalSize.width >= 100, logicalSize.height >= 80 {
+            if cgBounds.width < logicalSize.width * 0.55 || cgBounds.height < logicalSize.height * 0.55 {
+                return true
+            }
+        }
+        return false
+    }
+
     private func readCGWindowList(
         appByPID: [pid_t: AppSnapshot]
-    ) -> (cgByID: [CGWindowID: CGRecord], cgRecordsInOrder: [CGRecord], onScreenIDs: Set<CGWindowID>) {
+    ) -> (cgByID: [CGWindowID: CGRecord], cgRecordsInOrder: [CGRecord], onScreenIDs: Set<CGWindowID>, stageManagerStripRects: [CGRect]) {
         guard let rawArray = CGWindowListCopyWindowInfo([.optionAll, .excludeDesktopElements], kCGNullWindowID) else {
-            return ([:], [], [])
+            return ([:], [], [], [])
         }
 
         let count = CFArrayGetCount(rawArray)
@@ -230,8 +262,10 @@ public final class WindowDiscovery: @unchecked Sendable {
         var cgRecordsInOrder: [CGRecord] = []
         cgRecordsInOrder.reserveCapacity(min(count, 128))
         var onScreenIDs = Set<CGWindowID>(minimumCapacity: 64)
+        var stageManagerStripRects: [CGRect] = []
 
         let keyOwnerPID = Unmanaged.passUnretained(kCGWindowOwnerPID).toOpaque()
+        let keyOwnerName = Unmanaged.passUnretained(kCGWindowOwnerName).toOpaque()
         let keyNumber = Unmanaged.passUnretained(kCGWindowNumber).toOpaque()
         let keyLayer = Unmanaged.passUnretained(kCGWindowLayer).toOpaque()
         let keyAlpha = Unmanaged.passUnretained(kCGWindowAlpha).toOpaque()
@@ -243,13 +277,35 @@ public final class WindowDiscovery: @unchecked Sendable {
             guard let itemPtr = CFArrayGetValueAtIndex(rawArray, idx) else { continue }
             let dict = Unmanaged<CFDictionary>.fromOpaque(itemPtr).takeUnretainedValue()
 
-            // Fast reject non-regular app windows BEFORE reading any other attributes
+            // Fast reject non-regular app windows BEFORE reading other attributes,
+            // while still capturing live Stage Manager strip item rects owned by WindowManager.
             guard let pidPtr = CFDictionaryGetValue(dict, keyOwnerPID) else { continue }
             var pidVal: Int32 = 0
             let pidNum = Unmanaged<CFNumber>.fromOpaque(pidPtr).takeUnretainedValue()
             guard CFNumberGetValue(pidNum, .sInt32Type, &pidVal) else { continue }
             let pid = pid_t(pidVal)
-            guard appByPID[pid] != nil else { continue }
+            if appByPID[pid] == nil {
+                if let onScreenPtr = CFDictionaryGetValue(dict, keyIsOnscreen),
+                   CFBooleanGetValue(Unmanaged<CFBoolean>.fromOpaque(onScreenPtr).takeUnretainedValue()),
+                   let layerPtr = CFDictionaryGetValue(dict, keyLayer) {
+                    var layerVal: Int32 = -1
+                    let layerNum = Unmanaged<CFNumber>.fromOpaque(layerPtr).takeUnretainedValue()
+                    if CFNumberGetValue(layerNum, .sInt32Type, &layerVal),
+                       layerVal == 0,
+                       let ownerNamePtr = CFDictionaryGetValue(dict, keyOwnerName),
+                       (Unmanaged<CFString>.fromOpaque(ownerNamePtr).takeUnretainedValue() as String) == "WindowManager",
+                       let boundsPtr = CFDictionaryGetValue(dict, keyBounds) {
+                        var stripBounds = CGRect.zero
+                        let boundsDict = Unmanaged<CFDictionary>.fromOpaque(boundsPtr).takeUnretainedValue()
+                        if CGRectMakeWithDictionaryRepresentation(boundsDict, &stripBounds),
+                           stripBounds.width > 10, stripBounds.height > 10,
+                           stripBounds.width <= 400, stripBounds.height <= 400 {
+                            stageManagerStripRects.append(stripBounds)
+                        }
+                    }
+                }
+                continue
+            }
 
             guard let widPtr = CFDictionaryGetValue(dict, keyNumber) else { continue }
             var widVal: Int64 = 0
@@ -305,7 +361,7 @@ public final class WindowDiscovery: @unchecked Sendable {
             cgRecordsInOrder.append(record)
         }
 
-        return (cgByID, cgRecordsInOrder, onScreenIDs)
+        return (cgByID, cgRecordsInOrder, onScreenIDs, stageManagerStripRects)
     }
 
     private func performFastReconcile(
@@ -318,7 +374,7 @@ public final class WindowDiscovery: @unchecked Sendable {
         mruHeadWindowID: CGWindowID?
     ) -> DiscoveredWindows {
         let appByPID: [pid_t: AppSnapshot] = Dictionary(uniqueKeysWithValues: apps.map { ($0.pid, $0) })
-        let (cgByID, cgRecordsInOrder, onScreenIDs) = readCGWindowList(appByPID: appByPID)
+        let (cgByID, cgRecordsInOrder, onScreenIDs, stageManagerStripRects) = readCGWindowList(appByPID: appByPID)
 
         let hasSpaceAPI = PrivateAPIs.supportsSpaceInspection
         let activeSpaces = hasSpaceAPI ? PrivateAPIs.activeSpaceIDs() : []
@@ -327,6 +383,7 @@ public final class WindowDiscovery: @unchecked Sendable {
         var windowByID: [CGWindowID: WindowInfo] = [:]
         var axElementsByID: [CGWindowID: AXUIElement] = [:]
         var zOrderByID: [CGWindowID: Int] = [:]
+        var stageManagerOffStageIDs = Set<CGWindowID>()
 
         // 1. Reconcile cached windows against live CGWindowList & Space membership
         if let cached {
@@ -361,7 +418,19 @@ public final class WindowDiscovery: @unchecked Sendable {
                     continue
                 }
 
-                let bounds = (cg.bounds.width > 1 && cg.bounds.height > 1) ? cg.bounds : oldWin.frame
+                let isStageManagerStrip = isOnScreen && Self.isStageManagerStripBounds(
+                    cg.bounds,
+                    logicalSize: oldWin.frame.size,
+                    stripRects: stageManagerStripRects
+                )
+                if isStageManagerStrip {
+                    stageManagerOffStageIDs.insert(oldWin.id)
+                }
+
+                // Preserve the true unshrunken logical frame when a window is parked in the Stage Manager strip.
+                let bounds = (!isStageManagerStrip && cg.bounds.width > 1 && cg.bounds.height > 1)
+                    ? cg.bounds
+                    : oldWin.frame
                 let title = !cg.name.isEmpty ? cg.name : oldWin.title
                 let isFullscreen = oldWin.isFullscreen || screenSizes.contains { size in
                     abs(bounds.width - size.width) < 4 && abs(bounds.height - size.height) < 4
@@ -437,6 +506,15 @@ public final class WindowDiscovery: @unchecked Sendable {
                 continue
             }
 
+            let isStageManagerStrip = isOnScreen && Self.isStageManagerStripBounds(
+                cg.bounds,
+                logicalSize: nil,
+                stripRects: stageManagerStripRects
+            )
+            if isStageManagerStrip {
+                stageManagerOffStageIDs.insert(cg.wid)
+            }
+
             let isFullscreen = screenSizes.contains { size in
                 abs(cg.bounds.width - size.width) < 4 && abs(cg.bounds.height - size.height) < 4
             }
@@ -486,7 +564,8 @@ public final class WindowDiscovery: @unchecked Sendable {
             axElements: axElementsByID,
             activeWindowID: activeID,
             rejectedWindowIDs: rejectedIDs,
-            onScreenWindowIDs: onScreenIDs
+            onScreenWindowIDs: onScreenIDs,
+            stageManagerOffStageWindowIDs: stageManagerOffStageIDs
         )
     }
 
@@ -498,7 +577,7 @@ public final class WindowDiscovery: @unchecked Sendable {
         includeAllSpaces: Bool
     ) -> DiscoveredWindows {
         let appByPID: [pid_t: AppSnapshot] = Dictionary(uniqueKeysWithValues: apps.map { ($0.pid, $0) })
-        let (cgByID, cgRecordsInOrder, onScreenIDs) = readCGWindowList(appByPID: appByPID)
+        let (cgByID, cgRecordsInOrder, onScreenIDs, stageManagerStripRects) = readCGWindowList(appByPID: appByPID)
 
         let hasAX = AXIsProcessTrusted()
         let hasSpaceAPI = PrivateAPIs.supportsSpaceInspection
@@ -509,6 +588,7 @@ public final class WindowDiscovery: @unchecked Sendable {
         var zOrderByID: [CGWindowID: Int] = [:]
         var seenAXWindowIDs = Set<CGWindowID>()
         var rejectedWindowIDs = Set<CGWindowID>()
+        var stageManagerOffStageIDs = Set<CGWindowID>()
 
         // 2. Query Accessibility windows for all regular apps in parallel using batched attribute reads
         if hasAX && !apps.isEmpty {
@@ -521,6 +601,7 @@ public final class WindowDiscovery: @unchecked Sendable {
                     for: app,
                     cgByID: cgByID,
                     onScreenIDs: onScreenIDs,
+                    stageManagerStripRects: stageManagerStripRects,
                     hasSpaceAPI: hasSpaceAPI,
                     activeSpaces: activeSpaces,
                     selfPID: selfPID,
@@ -532,6 +613,7 @@ public final class WindowDiscovery: @unchecked Sendable {
             for res in results.slots {
                 seenAXWindowIDs.formUnion(res.seenIDs)
                 rejectedWindowIDs.formUnion(res.rejectedIDs)
+                stageManagerOffStageIDs.formUnion(res.stageManagerOffStageIDs)
                 for win in res.windows {
                     windowByID[win.id] = win
                 }
@@ -616,6 +698,11 @@ public final class WindowDiscovery: @unchecked Sendable {
                     isFullscreen: isFullscreen
                 )
 
+                if onScreenIDs.contains(cg.wid)
+                    && Self.isStageManagerStripBounds(cg.bounds, logicalSize: nil, stripRects: stageManagerStripRects) {
+                    stageManagerOffStageIDs.insert(cg.wid)
+                }
+
                 windowByID[cg.wid] = info
                 zOrderByID[cg.wid] = cg.zOrder
             }
@@ -638,7 +725,8 @@ public final class WindowDiscovery: @unchecked Sendable {
             axElements: axElementsByID,
             activeWindowID: activeID,
             rejectedWindowIDs: rejectedWindowIDs,
-            onScreenWindowIDs: onScreenIDs
+            onScreenWindowIDs: onScreenIDs,
+            stageManagerOffStageWindowIDs: stageManagerOffStageIDs
         )
     }
 
@@ -646,6 +734,7 @@ public final class WindowDiscovery: @unchecked Sendable {
         for app: AppSnapshot,
         cgByID: [CGWindowID: CGRecord],
         onScreenIDs: Set<CGWindowID>,
+        stageManagerStripRects: [CGRect],
         hasSpaceAPI: Bool,
         activeSpaces: Set<UInt64>,
         selfPID: pid_t,
@@ -675,6 +764,15 @@ public final class WindowDiscovery: @unchecked Sendable {
             let layer = cg?.layer ?? 0
             let alpha = cg?.alpha ?? 1.0
             let bounds = (attrs.frame.width > 1 && attrs.frame.height > 1) ? attrs.frame : (cg?.bounds ?? .zero)
+            if let cg,
+               onScreenIDs.contains(wid),
+               Self.isStageManagerStripBounds(
+                   cg.bounds,
+                   logicalSize: (attrs.frame.width > 1 && attrs.frame.height > 1) ? attrs.frame.size : nil,
+                   stripRects: stageManagerStripRects
+               ) {
+                result.stageManagerOffStageIDs.insert(wid)
+            }
             let winSpaces = hasSpaceAPI ? PrivateAPIs.spaceIDs(for: wid) : []
             let onActiveSpace: Bool
             if hasSpaceAPI && !activeSpaces.isEmpty {
