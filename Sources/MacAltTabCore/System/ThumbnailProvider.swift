@@ -4,22 +4,42 @@ import Foundation
 import ScreenCaptureKit
 
 /// Fast heuristic to detect blank/purged GPU placeholder frames (e.g. solid gray/black or transparent
-/// captures returned by WindowServer for off-stage/occluded WebKit/Metal windows).
+/// captures returned by WindowServer for off-stage/occluded WebKit/Metal windows) while preserving
+/// transparent/vibrancy windows (e.g. Ghostty with `background-opacity = 0`) and sparse terminals.
 public enum ThumbnailQuality {
     /// Returns `true` if the image appears to be completely transparent or a flat single-color placeholder
     /// with virtually no visual detail.
     public static func isLikelyBlankPlaceholder(_ cgImage: CGImage) -> Bool {
-        let sampleSize = 16
-        let bytesPerRow = sampleSize * 4
-        var pixels = [UInt8](repeating: 0, count: sampleSize * bytesPerRow)
+        let srcWidth = cgImage.width
+        let srcHeight = cgImage.height
+        guard srcWidth >= 4, srcHeight >= 4 else { return true }
+
+        // Cap sampling grid at 320px on the long edge so thin terminal text stays crisp
+        // (avoiding 16x16 blur-out) while keeping per-window analysis sub-millisecond.
+        let maxSampleDim = 320
+        let sampleWidth: Int
+        let sampleHeight: Int
+        if max(srcWidth, srcHeight) <= maxSampleDim {
+            sampleWidth = srcWidth
+            sampleHeight = srcHeight
+        } else if srcWidth >= srcHeight {
+            sampleWidth = maxSampleDim
+            sampleHeight = max(4, Int(round(Double(srcHeight) * Double(maxSampleDim) / Double(srcWidth))))
+        } else {
+            sampleHeight = maxSampleDim
+            sampleWidth = max(4, Int(round(Double(srcWidth) * Double(maxSampleDim) / Double(srcHeight))))
+        }
+
+        let bytesPerRow = sampleWidth * 4
+        var pixels = [UInt8](repeating: 0, count: sampleHeight * bytesPerRow)
 
         let colorSpace = CGColorSpaceCreateDeviceRGB()
         let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
 
         guard let ctx = CGContext(
             data: &pixels,
-            width: sampleSize,
-            height: sampleSize,
+            width: sampleWidth,
+            height: sampleHeight,
             bitsPerComponent: 8,
             bytesPerRow: bytesPerRow,
             space: colorSpace,
@@ -29,52 +49,115 @@ public enum ThumbnailQuality {
         }
 
         ctx.interpolationQuality = .low
-        ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: sampleSize, height: sampleSize))
+        ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: sampleWidth, height: sampleHeight))
 
-        let totalPixels = sampleSize * sampleSize
-        var opaqueCount = 0
-        var refR: Int = -1
-        var refG: Int = -1
-        var refB: Int = -1
-        var variedCount = 0
+        let totalPixels = sampleWidth * sampleHeight
+        let minVariedPixels = max(12, totalPixels / 2500)
+        let colorDiffThreshold = 14
 
-        for i in 0..<totalPixels {
-            let offset = i * 4
-            let a = pixels[offset + 3]
-            // Ignore transparent corner/border pixels (e.g. macOS window rounded corners)
-            guard a >= 200 else { continue }
+        // Signal 1: Color diversity among strong-alpha pixels (a >= 200) using unpremultiplied RGB
+        // so anti-aliased edges and faint drop shadows never trigger false positives.
+        var refStrongR = -1
+        var refStrongG = -1
+        var refStrongB = -1
+        var variedStrongCount = 0
 
-            opaqueCount += 1
-            let r = Int(pixels[offset])
-            let g = Int(pixels[offset + 1])
-            let b = Int(pixels[offset + 2])
+        // Signal 2: Color diversity among strictly interior semi-transparent pixels (self and 4 neighbors
+        // have a >= 96), catching translucent terminals (e.g. background-opacity = 0.4..0.75) with text
+        // while staying immune to outer shadow/anti-alias blending on solid placeholders.
+        var refInteriorR = -1
+        var refInteriorG = -1
+        var refInteriorB = -1
+        var variedInteriorCount = 0
 
-            if refR < 0 {
-                refR = r
-                refG = g
-                refB = b
-                continue
+        // Signal 3: Horizontal multi-run structure on transparent backgrounds (a < 40 <-> a >= 120).
+        // A convex solid/rounded placeholder has at most 1 visible run per row, whereas even a single
+        // line of monochrome text on an opacity=0 terminal produces multiple rows with >= 3 glyph runs.
+        var multiRunRows = 0
+
+        for y in 0..<sampleHeight {
+            let rowOffset = y * bytesPerRow
+            var runsInRow = 0
+            var inVisibleRun = false
+            var sawGapSinceLastRun = true
+
+            for x in 0..<sampleWidth {
+                let offset = rowOffset + x * 4
+                let a = Int(pixels[offset + 3])
+
+                if a >= 120 {
+                    if !inVisibleRun && sawGapSinceLastRun {
+                        runsInRow += 1
+                        inVisibleRun = true
+                        sawGapSinceLastRun = false
+                    }
+                } else if a < 40 {
+                    inVisibleRun = false
+                    sawGapSinceLastRun = true
+                }
+
+                guard a >= 96 else { continue }
+
+                let pr = Int(pixels[offset])
+                let pg = Int(pixels[offset + 1])
+                let pb = Int(pixels[offset + 2])
+                let r = min(255, (pr * 255 + a / 2) / a)
+                let g = min(255, (pg * 255 + a / 2) / a)
+                let b = min(255, (pb * 255 + a / 2) / a)
+
+                if a >= 200 {
+                    if refStrongR < 0 {
+                        refStrongR = r
+                        refStrongG = g
+                        refStrongB = b
+                    } else if abs(r - refStrongR) > colorDiffThreshold
+                                || abs(g - refStrongG) > colorDiffThreshold
+                                || abs(b - refStrongB) > colorDiffThreshold {
+                        variedStrongCount += 1
+                        if variedStrongCount >= minVariedPixels {
+                            return false
+                        }
+                    }
+                }
+
+                // Check strictly interior pixels (avoiding 1px outer anti-aliased boundary)
+                if x > 0 && x + 1 < sampleWidth && y > 0 && y + 1 < sampleHeight {
+                    let leftA = pixels[offset - 4 + 3]
+                    let rightA = pixels[offset + 4 + 3]
+                    let upA = pixels[offset - bytesPerRow + 3]
+                    let downA = pixels[offset + bytesPerRow + 3]
+                    if leftA >= 96 && rightA >= 96 && upA >= 96 && downA >= 96 {
+                        if refInteriorR < 0 {
+                            refInteriorR = r
+                            refInteriorG = g
+                            refInteriorB = b
+                        } else if abs(r - refInteriorR) > colorDiffThreshold
+                                    || abs(g - refInteriorG) > colorDiffThreshold
+                                    || abs(b - refInteriorB) > colorDiffThreshold {
+                            variedInteriorCount += 1
+                            if variedInteriorCount >= minVariedPixels {
+                                return false
+                            }
+                        }
+                    }
+                }
             }
 
-            if abs(r - refR) > 5 || abs(g - refG) > 5 || abs(b - refB) > 5 {
-                variedCount += 1
-                if variedCount >= 4 {
+            if runsInRow >= 3 {
+                multiRunRows += 1
+                if multiRunRows >= 3 {
                     return false
                 }
             }
         }
 
-        // Completely transparent or fewer than 4 opaque pixels -> blank
-        if opaqueCount < max(4, totalPixels / 20) {
-            return true
-        }
-
-        // Fewer than 4 varied pixels across all opaque samples -> flat solid-color placeholder
-        return variedCount < 4
+        return true
     }
 
     /// Crops away transparent margins and translucent macOS drop-shadow padding around a captured window image,
     /// returning the tight opaque window content so thumbnails always fill their card cleanly.
+    /// Transparent/vibrancy windows (e.g. Ghostty with `background-opacity = 0`) are preserved uncropped
+    /// rather than collapsing to just their titlebar or sparse text bounds.
     public static func trimmingTransparentMargins(
         _ cgImage: CGImage,
         alphaThreshold: UInt8 = 180
@@ -108,12 +191,14 @@ public enum ThumbnailQuality {
         var maxY = -1
         var minX = width
         var maxX = -1
+        var opaquePixelCount = 0
 
         for y in 0..<height {
             let rowOffset = y * bytesPerRow
             var rowHasOpaque = false
             for x in 0..<width {
                 if pixels[rowOffset + x * 4 + 3] >= alphaThreshold {
+                    opaquePixelCount += 1
                     rowHasOpaque = true
                     if x < minX { minX = x }
                     if x > maxX { maxX = x }
@@ -133,6 +218,16 @@ public enum ThumbnailQuality {
         // Only crop if we actually trimmed meaningful margin and retained a valid image
         guard cropWidth >= 16, cropHeight >= 16 else { return cgImage }
         if minX == 0 && minY == 0 && cropWidth == width && cropHeight == height {
+            return cgImage
+        }
+
+        // Guard against transparent-background windows (e.g. Ghostty with background-opacity = 0):
+        // A real opaque window with shadow padding keeps a solid opaque body (>= 60% fill inside the
+        // cropped rect) and retains a substantial share of the capture frame (>= 45% of each dimension).
+        let widthRatio = Double(cropWidth) / Double(width)
+        let heightRatio = Double(cropHeight) / Double(height)
+        let opaqueFillRatio = Double(opaquePixelCount) / Double(cropWidth * cropHeight)
+        guard widthRatio >= 0.45, heightRatio >= 0.45, opaqueFillRatio >= 0.60 else {
             return cgImage
         }
 

@@ -101,4 +101,117 @@ struct ThumbnailQualityTests {
         #expect(trimmed.height == 80)
         #expect(!ThumbnailQuality.isLikelyBlankPlaceholder(trimmed))
     }
+
+    @Test("Rejects rounded gray placeholder even with drop shadow and uniform semi-transparent box")
+    func rejectsShadowedAndTranslucentPlaceholders() {
+        let shadowedRounded = makeTestImage(width: 240, height: 160) { ctx in
+            ctx.clear(CGRect(x: 0, y: 0, width: 240, height: 160))
+            // Faint drop shadow behind rounded placeholder
+            let shadowPath = CGPath(
+                roundedRect: CGRect(x: 16, y: 12, width: 208, height: 132),
+                cornerWidth: 16,
+                cornerHeight: 16,
+                transform: nil
+            )
+            ctx.setFillColor(CGColor(red: 0, green: 0, blue: 0, alpha: 0.2))
+            ctx.addPath(shadowPath)
+            ctx.fillPath()
+
+            let bodyPath = CGPath(
+                roundedRect: CGRect(x: 24, y: 20, width: 192, height: 120),
+                cornerWidth: 14,
+                cornerHeight: 14,
+                transform: nil
+            )
+            ctx.setFillColor(CGColor(red: 0.4, green: 0.4, blue: 0.4, alpha: 1.0))
+            ctx.addPath(bodyPath)
+            ctx.fillPath()
+        }
+        #expect(ThumbnailQuality.isLikelyBlankPlaceholder(shadowedRounded))
+
+        let flatTranslucent = makeTestImage(width: 240, height: 160) { ctx in
+            ctx.clear(CGRect(x: 0, y: 0, width: 240, height: 160))
+            ctx.setFillColor(CGColor(red: 0.15, green: 0.15, blue: 0.18, alpha: 0.55))
+            ctx.fill(CGRect(x: 0, y: 0, width: 240, height: 160))
+        }
+        #expect(ThumbnailQuality.isLikelyBlankPlaceholder(flatTranslucent))
+    }
+
+    @Test("Preserves transparent Ghostty-style terminal with titlebar and prompt uncropped")
+    func preservesTransparentTerminalWithTitlebar() {
+        let ghostty = makeTestImage(width: 640, height: 400) { ctx in
+            // Fully transparent terminal body (background-opacity = 0)
+            ctx.clear(CGRect(x: 0, y: 0, width: 640, height: 400))
+            // Translucent titlebar at top
+            ctx.setFillColor(CGColor(red: 0.12, green: 0.12, blue: 0.14, alpha: 0.85))
+            ctx.fill(CGRect(x: 0, y: 372, width: 640, height: 28))
+            // Traffic light dots
+            ctx.setFillColor(CGColor(red: 1.0, green: 0.37, blue: 0.34, alpha: 1.0))
+            ctx.fillEllipse(in: CGRect(x: 12, y: 380, width: 12, height: 12))
+            ctx.setFillColor(CGColor(red: 1.0, green: 0.74, blue: 0.18, alpha: 1.0))
+            ctx.fillEllipse(in: CGRect(x: 32, y: 380, width: 12, height: 12))
+            ctx.setFillColor(CGColor(red: 0.15, green: 0.79, blue: 0.25, alpha: 1.0))
+            ctx.fillEllipse(in: CGRect(x: 52, y: 380, width: 12, height: 12))
+            // Sparse prompt glyphs near top-left
+            ctx.setFillColor(CGColor(red: 0.92, green: 0.94, blue: 0.98, alpha: 1.0))
+            for i in 0..<12 {
+                ctx.fill(CGRect(x: 16 + i * 10, y: 344, width: 6, height: 12))
+            }
+        }
+
+        let trimmed = ThumbnailQuality.trimmingTransparentMargins(ghostty)
+        #expect(trimmed.width == 640)
+        #expect(trimmed.height == 400)
+        #expect(!ThumbnailQuality.isLikelyBlankPlaceholder(trimmed))
+    }
+
+    @Test("Preserves borderless transparent terminal with monochrome text")
+    func preservesBorderlessTransparentTerminal() {
+        let borderless = makeTestImage(width: 640, height: 400) { ctx in
+            ctx.clear(CGRect(x: 0, y: 0, width: 640, height: 400))
+            // Only white monochrome glyphs on completely transparent background
+            ctx.setFillColor(CGColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 1.0))
+            for i in 0..<14 {
+                ctx.fill(CGRect(x: 20 + i * 12, y: 356, width: 6, height: 14))
+            }
+        }
+
+        let trimmed = ThumbnailQuality.trimmingTransparentMargins(borderless)
+        #expect(trimmed.width == 640)
+        #expect(trimmed.height == 400)
+        #expect(!ThumbnailQuality.isLikelyBlankPlaceholder(trimmed))
+    }
+
+    @Test("Preserves semi-transparent terminal with text (background-opacity = 0.5)")
+    func preservesSemiTransparentTerminal() {
+        let translucent = makeTestImage(width: 640, height: 400) { ctx in
+            ctx.clear(CGRect(x: 0, y: 0, width: 640, height: 400))
+            ctx.setFillColor(CGColor(red: 0.1, green: 0.11, blue: 0.14, alpha: 0.5))
+            ctx.fill(CGRect(x: 0, y: 0, width: 640, height: 400))
+            // Text glyphs drawn over semi-transparent background
+            ctx.setFillColor(CGColor(red: 0.9, green: 0.92, blue: 0.96, alpha: 0.95))
+            for i in 0..<16 {
+                ctx.fill(CGRect(x: 20 + i * 10, y: 340, width: 6, height: 12))
+            }
+        }
+
+        let trimmed = ThumbnailQuality.trimmingTransparentMargins(translucent)
+        #expect(trimmed.width == 640)
+        #expect(trimmed.height == 400)
+        #expect(!ThumbnailQuality.isLikelyBlankPlaceholder(trimmed))
+    }
+
+    @Test("Accepts sparse opaque dark terminal with single prompt line")
+    func acceptsSparseOpaqueTerminal() {
+        let sparseOpaque = makeTestImage(width: 640, height: 400) { ctx in
+            ctx.setFillColor(CGColor(red: 0.09, green: 0.1, blue: 0.12, alpha: 1.0))
+            ctx.fill(CGRect(x: 0, y: 0, width: 640, height: 400))
+            ctx.setFillColor(CGColor(red: 0.85, green: 0.88, blue: 0.95, alpha: 1.0))
+            for i in 0..<10 {
+                ctx.fill(CGRect(x: 18 + i * 10, y: 360, width: 6, height: 12))
+            }
+        }
+
+        #expect(!ThumbnailQuality.isLikelyBlankPlaceholder(sparseOpaque))
+    }
 }
