@@ -145,6 +145,43 @@ struct SwitcherSessionTests {
         }
     }
 
+    @Test("SwitcherLayout balances columns across visible rows and preserves maxCols when scrolling")
+    func switcherLayoutBalancedRows() {
+        let wideVisible = CGRect(x: 0, y: 0, width: 1920, height: 1080) // maxCols = 6 for .regular
+        let expectedWide: [(Int, Int, [Int])] = [
+            (1, 1, [1]),
+            (6, 6, [6]),
+            (7, 4, [4, 3]),
+            (8, 4, [4, 4]),
+            (9, 5, [5, 4]),
+            (10, 5, [5, 5]),
+            (11, 6, [6, 5]),
+            (12, 6, [6, 6]),
+            (13, 5, [5, 5, 3]),
+            (14, 5, [5, 5, 4]),
+            (15, 5, [5, 5, 5]),
+            (16, 6, [6, 6, 4]),
+            (18, 6, [6, 6, 6]),
+            (19, 6, [6, 6, 6, 1]), // > maxVisibleRows -> keep maxCols for scrolling
+            (24, 6, [6, 6, 6, 6])
+        ]
+
+        for (count, expectedCols, expectedRowCounts) in expectedWide {
+            let cols = SwitcherLayout.computeColumns(itemCount: count, visibleFrame: wideVisible, cardSize: .regular)
+            #expect(cols == expectedCols)
+            let rowCounts = SwitcherLayout.rowRanges(itemCount: count, columns: cols).map(\.count)
+            #expect(rowCounts == expectedRowCounts)
+        }
+
+        // 14" MacBook Pro logical width (1512px) fits maxCols = 5 for .regular
+        let laptopVisible = CGRect(x: 0, y: 0, width: 1512, height: 900)
+        #expect(SwitcherLayout.computeColumns(itemCount: 5, visibleFrame: laptopVisible, cardSize: .regular) == 5)
+        #expect(SwitcherLayout.computeColumns(itemCount: 6, visibleFrame: laptopVisible, cardSize: .regular) == 3)
+        #expect(SwitcherLayout.computeColumns(itemCount: 7, visibleFrame: laptopVisible, cardSize: .regular) == 4)
+        #expect(SwitcherLayout.computeColumns(itemCount: 16, visibleFrame: laptopVisible, cardSize: .regular) == 5)
+        #expect(SwitcherLayout.rowRanges(itemCount: 0, columns: 4).isEmpty)
+    }
+
     @Test("PointerHoverGate suppresses hover during keyboard selection until pointer intentionally moves")
     func pointerHoverGateBehavior() {
         var gate = PointerHoverGate(activationDistance: 2.0)

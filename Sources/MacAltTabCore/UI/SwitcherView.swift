@@ -141,7 +141,25 @@ public enum SwitcherLayout {
         let maxUsableWidth = visibleFrame.width * 0.88 - (outerPadding * 2 + gridInset)
         let slotWidth = cardSize.cardWidth + spacing
         let maxCols = max(1, min(6, Int(floor((maxUsableWidth + spacing) / slotWidth))))
-        return max(1, min(maxCols, max(1, itemCount)))
+        let clampedCount = max(1, itemCount)
+        guard clampedCount > maxCols else {
+            return clampedCount
+        }
+
+        let rows = Int(ceil(Double(clampedCount) / Double(maxCols)))
+        guard rows <= maxVisibleRows else {
+            return maxCols
+        }
+
+        return max(1, min(maxCols, Int(ceil(Double(clampedCount) / Double(rows)))))
+    }
+
+    public static func rowRanges(itemCount: Int, columns: Int) -> [Range<Int>] {
+        guard itemCount > 0 else { return [] }
+        let cols = max(1, min(columns, itemCount))
+        return stride(from: 0, to: itemCount, by: cols).map { start in
+            start..<min(start + cols, itemCount)
+        }
     }
 
     public static func gridHeight(
@@ -230,45 +248,45 @@ public struct SwitcherView: View {
         )
     }
 
-    private var gridColumns: [GridItem] {
-        let cols = max(1, min(viewModel.columns, max(1, viewModel.items.count)))
-        return Array(
-            repeating: GridItem(.fixed(viewModel.cardSize.cardWidth), spacing: spacing, alignment: .top),
-            count: cols
-        )
-    }
-
     private var windowGrid: some View {
-        ScrollViewReader { proxy in
-            ScrollView(.vertical, showsIndicators: viewModel.items.count > viewModel.columns * SwitcherLayout.maxVisibleRows) {
-                LazyVGrid(columns: gridColumns, spacing: spacing) {
-                    ForEach(Array(viewModel.items.enumerated()), id: \.element.id) { index, item in
-                        WindowCardView(
-                            item: item,
-                            isSelected: index == viewModel.selectedIndex,
-                            isHovered: viewModel.isPointerHoverActive && viewModel.hoveredWindowID == item.id,
-                            cardSize: viewModel.cardSize,
-                            showThumbnail: viewModel.showThumbnails,
-                            onHoverChanged: { hovering in
-                                viewModel.setHovered(windowID: item.id, isHovering: hovering)
-                            },
-                            onClick: {
-                                viewModel.onCommitIndex?(index)
-                            },
-                            onClose: {
-                                viewModel.onCloseIndex?(index)
+        let cols = max(1, min(viewModel.columns, max(1, viewModel.items.count)))
+        let rows = SwitcherLayout.rowRanges(itemCount: viewModel.items.count, columns: cols)
+        return ScrollViewReader { proxy in
+            ScrollView(.vertical, showsIndicators: viewModel.items.count > cols * SwitcherLayout.maxVisibleRows) {
+                LazyVStack(alignment: .center, spacing: spacing) {
+                    ForEach(Array(rows.enumerated()), id: \.offset) { rowIndex, rowRange in
+                        HStack(alignment: .top, spacing: spacing) {
+                            ForEach(Array(zip(rowRange, viewModel.items[rowRange])), id: \.1.id) { index, item in
+                                WindowCardView(
+                                    item: item,
+                                    isSelected: index == viewModel.selectedIndex,
+                                    isHovered: viewModel.isPointerHoverActive && viewModel.hoveredWindowID == item.id,
+                                    cardSize: viewModel.cardSize,
+                                    showThumbnail: viewModel.showThumbnails,
+                                    onHoverChanged: { hovering in
+                                        viewModel.setHovered(windowID: item.id, isHovering: hovering)
+                                    },
+                                    onClick: {
+                                        viewModel.onCommitIndex?(index)
+                                    },
+                                    onClose: {
+                                        viewModel.onCloseIndex?(index)
+                                    }
+                                )
                             }
-                        )
-                        .id(item.id)
+                        }
+                        .id(rowIndex)
                     }
                 }
+                .frame(maxWidth: .infinity)
                 .padding(2)
             }
             .frame(maxHeight: maxGridHeight)
             .onChange(of: viewModel.selectedIndex) { _, newIndex in
                 if viewModel.items.indices.contains(newIndex) {
+                    let rowIndex = newIndex / cols
                     withAnimation(.easeOut(duration: 0.12)) {
-                        proxy.scrollTo(viewModel.items[newIndex].id, anchor: .center)
+                        proxy.scrollTo(rowIndex, anchor: .center)
                     }
                 }
             }
