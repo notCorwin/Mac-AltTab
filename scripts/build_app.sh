@@ -5,7 +5,16 @@ ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 APP_NAME="MacAltTab"
 DISPLAY_NAME="Mac AltTab"
 BUNDLE_ID="com.local.MacAltTab"
-VERSION="1.0.0"
+VERSION_FILE="$ROOT_DIR/VERSION"
+if [[ -f "$VERSION_FILE" ]]; then
+    VERSION="$(tr -d '[:space:]' < "$VERSION_FILE")"
+else
+    VERSION="1.0.0"
+fi
+if [[ -z "$VERSION" ]]; then
+    echo "Error: VERSION file is empty" >&2
+    exit 1
+fi
 
 BUILD_DIR="$ROOT_DIR/build"
 APP_BUNDLE="$BUILD_DIR/$APP_NAME.app"
@@ -156,7 +165,7 @@ cat > "$CONTENTS_DIR/Info.plist" <<PLIST
     <key>CFBundleShortVersionString</key>
     <string>${VERSION}</string>
     <key>CFBundleVersion</key>
-    <string>1</string>
+    <string>${VERSION}</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
     <key>LSUIElement</key>

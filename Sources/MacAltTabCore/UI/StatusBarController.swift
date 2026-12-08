@@ -105,7 +105,7 @@ public final class StatusBarController: NSObject {
                 .withSymbolConfiguration(config)
             image?.isTemplate = true
             button.image = image
-            button.toolTip = "Mac AltTab (\(preferences.triggerModifier.displayName))"
+            button.toolTip = "Mac AltTab \(AppVersion.display) (\(preferences.triggerModifier.displayName))"
         }
 
         permissionWarningItem.isHidden = permissions.hasAccessibility

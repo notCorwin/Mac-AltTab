@@ -236,6 +236,14 @@ public struct PreferencesView: View {
             }
 
             HStack {
+                Text("当前版本")
+                Spacer()
+                Text(AppVersion.display)
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+            }
+
+            HStack {
                 Text("应用控制")
                 Spacer()
                 Button("重启应用") {

@@ -50,6 +50,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 }
 
+if CommandLine.arguments.contains("--version") || CommandLine.arguments.contains("-v") {
+    print("Mac AltTab \(AppVersion.current)")
+    exit(0)
+}
+
 let app = NSApplication.shared
 let delegate = AppDelegate()
 app.delegate = delegate
