@@ -263,6 +263,9 @@ public final class WindowDiscovery: @unchecked Sendable {
         let primaryHeight = NSScreen.screens.first?.frame.height ?? 0
         let activeNSWindow = app.keyWindow ?? app.mainWindow
         let hasSpaceAPI = PrivateAPIs.supportsSpaceInspection
+        let spaceMembership: PrivateAPIs.SpaceWindowMembership? = (hasSpaceAPI && isHidden && isRegular)
+            ? PrivateAPIs.spaceWindowMembership()
+            : nil
 
         var snapshots: [SelfWindowSnapshot] = []
         var activeID: CGWindowID?
@@ -276,7 +279,7 @@ public final class WindowDiscovery: @unchecked Sendable {
             // while remaining attached to their Space and keeping activationPolicy == .regular.
             if !win.isVisible && !win.isMiniaturized {
                 guard isHidden && isRegular else { continue }
-                if hasSpaceAPI && PrivateAPIs.spaceIDs(for: wid).isEmpty {
+                if let spaceMembership, !spaceMembership.belongsToAnySpace(wid) {
                     continue
                 }
             }
@@ -492,8 +495,7 @@ public final class WindowDiscovery: @unchecked Sendable {
         onScreenIDs: Set<CGWindowID>,
         stageManagerStripRects: [CGRect],
         screenSizes: [CGSize],
-        hasSpaceAPI: Bool,
-        activeSpaces: Set<UInt64>,
+        spaceMembership: PrivateAPIs.SpaceWindowMembership?,
         includeMinimized: Bool,
         includeAllSpaces: Bool,
         windowByID: inout [CGWindowID: WindowInfo],
@@ -511,9 +513,8 @@ public final class WindowDiscovery: @unchecked Sendable {
             let onActiveSpace: Bool
             if isOnScreen {
                 onActiveSpace = true
-            } else if hasSpaceAPI && !activeSpaces.isEmpty {
-                let winSpaces = PrivateAPIs.spaceIDs(for: selfWin.wid)
-                onActiveSpace = !winSpaces.isDisjoint(with: activeSpaces)
+            } else if let spaceMembership, !spaceMembership.activeSpaceIDs.isEmpty {
+                onActiveSpace = spaceMembership.isOnActiveSpace(selfWin.wid)
             } else {
                 onActiveSpace = selfWin.isOnActiveSpace
             }
@@ -599,7 +600,9 @@ public final class WindowDiscovery: @unchecked Sendable {
         let (cgByID, cgRecordsInOrder, onScreenIDs, stageManagerStripRects) = readCGWindowList(appByPID: appByPID)
 
         let hasSpaceAPI = PrivateAPIs.supportsSpaceInspection
-        let activeSpaces = hasSpaceAPI ? PrivateAPIs.activeSpaceIDs() : []
+        let spaceMembership: PrivateAPIs.SpaceWindowMembership? = hasSpaceAPI
+            ? PrivateAPIs.spaceWindowMembership()
+            : nil
         let rejectedIDs = cached?.rejectedWindowIDs ?? []
 
         var windowByID: [CGWindowID: WindowInfo] = [:]
@@ -614,8 +617,7 @@ public final class WindowDiscovery: @unchecked Sendable {
             onScreenIDs: onScreenIDs,
             stageManagerStripRects: stageManagerStripRects,
             screenSizes: screenSizes,
-            hasSpaceAPI: hasSpaceAPI,
-            activeSpaces: activeSpaces,
+            spaceMembership: spaceMembership,
             includeMinimized: includeMinimized,
             includeAllSpaces: includeAllSpaces,
             windowByID: &windowByID,
@@ -640,17 +642,19 @@ public final class WindowDiscovery: @unchecked Sendable {
                 if isOnScreen {
                     // On-screen windows are guaranteed to belong to an active Space; skip SkyLight IPC.
                     onActiveSpace = true
-                } else {
-                    let winSpaces = hasSpaceAPI ? PrivateAPIs.spaceIDs(for: oldWin.id) : []
-                    if hasSpaceAPI && !isMinimized && !app.isHidden && winSpaces.isEmpty {
+                } else if let spaceMembership {
+                    let inAnySpace = spaceMembership.belongsToAnySpace(oldWin.id)
+                    if !isMinimized && !app.isHidden && !inAnySpace {
                         // Window was ordered out / closed since last AX snapshot
                         continue
                     }
-                    if hasSpaceAPI && !activeSpaces.isEmpty {
-                        onActiveSpace = !winSpaces.isDisjoint(with: activeSpaces)
+                    if !spaceMembership.activeSpaceIDs.isEmpty {
+                        onActiveSpace = spaceMembership.isOnActiveSpace(oldWin.id)
                     } else {
                         onActiveSpace = !isMinimized && !app.isHidden && oldWin.isFullscreen
                     }
+                } else {
+                    onActiveSpace = !isMinimized && !app.isHidden && oldWin.isFullscreen
                 }
 
                 if !includeAllSpaces && !onActiveSpace && !isMinimized && !app.isHidden {
@@ -705,11 +709,10 @@ public final class WindowDiscovery: @unchecked Sendable {
             let isOnScreen = onScreenIDs.contains(cg.wid)
             var onActiveSpace = isOnScreen
             if !isOnScreen {
-                if hasSpaceAPI {
-                    let winSpaces = PrivateAPIs.spaceIDs(for: cg.wid)
-                    guard !winSpaces.isEmpty else { continue }
-                    if !activeSpaces.isEmpty {
-                        onActiveSpace = !winSpaces.isDisjoint(with: activeSpaces)
+                if let spaceMembership {
+                    guard spaceMembership.belongsToAnySpace(cg.wid) else { continue }
+                    if !spaceMembership.activeSpaceIDs.isEmpty {
+                        onActiveSpace = spaceMembership.isOnActiveSpace(cg.wid)
                     }
                 } else if cg.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     continue
@@ -829,7 +832,9 @@ public final class WindowDiscovery: @unchecked Sendable {
 
         let hasAX = AXIsProcessTrusted()
         let hasSpaceAPI = PrivateAPIs.supportsSpaceInspection
-        let activeSpaces = hasSpaceAPI ? PrivateAPIs.activeSpaceIDs() : []
+        let spaceMembership: PrivateAPIs.SpaceWindowMembership? = hasSpaceAPI
+            ? PrivateAPIs.spaceWindowMembership()
+            : nil
 
         var axElementsByID: [CGWindowID: AXUIElement] = [:]
         var windowByID: [CGWindowID: WindowInfo] = [:]
@@ -845,8 +850,7 @@ public final class WindowDiscovery: @unchecked Sendable {
             onScreenIDs: onScreenIDs,
             stageManagerStripRects: stageManagerStripRects,
             screenSizes: screenSizes,
-            hasSpaceAPI: hasSpaceAPI,
-            activeSpaces: activeSpaces,
+            spaceMembership: spaceMembership,
             includeMinimized: includeMinimized,
             includeAllSpaces: includeAllSpaces,
             windowByID: &windowByID,
@@ -866,8 +870,7 @@ public final class WindowDiscovery: @unchecked Sendable {
                     cgByID: cgByID,
                     onScreenIDs: onScreenIDs,
                     stageManagerStripRects: stageManagerStripRects,
-                    hasSpaceAPI: hasSpaceAPI,
-                    activeSpaces: activeSpaces,
+                    spaceMembership: spaceMembership,
                     includeMinimized: includeMinimized,
                     includeAllSpaces: includeAllSpaces
                 )
@@ -905,12 +908,11 @@ public final class WindowDiscovery: @unchecked Sendable {
                 guard cg.bounds.width >= 120, cg.bounds.height >= 80 else { continue }
 
                 var onActiveSpace = onScreenIDs.contains(cg.wid)
-                if hasSpaceAPI {
-                    let winSpaces = PrivateAPIs.spaceIDs(for: cg.wid)
-                    guard !winSpaces.isEmpty else { continue }
+                if let spaceMembership {
+                    guard spaceMembership.belongsToAnySpace(cg.wid) else { continue }
 
-                    if !activeSpaces.isEmpty {
-                        onActiveSpace = !winSpaces.isDisjoint(with: activeSpaces)
+                    if !spaceMembership.activeSpaceIDs.isEmpty {
+                        onActiveSpace = spaceMembership.isOnActiveSpace(cg.wid)
                         if hasAX && onActiveSpace {
                             rejectedWindowIDs.insert(cg.wid)
                             continue
@@ -1006,8 +1008,7 @@ public final class WindowDiscovery: @unchecked Sendable {
         cgByID: [CGWindowID: CGRecord],
         onScreenIDs: Set<CGWindowID>,
         stageManagerStripRects: [CGRect],
-        hasSpaceAPI: Bool,
-        activeSpaces: Set<UInt64>,
+        spaceMembership: PrivateAPIs.SpaceWindowMembership?,
         includeMinimized: Bool,
         includeAllSpaces: Bool
     ) -> AppAXResult {
@@ -1043,10 +1044,9 @@ public final class WindowDiscovery: @unchecked Sendable {
                ) {
                 result.stageManagerOffStageIDs.insert(wid)
             }
-            let winSpaces = hasSpaceAPI ? PrivateAPIs.spaceIDs(for: wid) : []
             let onActiveSpace: Bool
-            if hasSpaceAPI && !activeSpaces.isEmpty {
-                onActiveSpace = !winSpaces.isDisjoint(with: activeSpaces)
+            if let spaceMembership, !spaceMembership.activeSpaceIDs.isEmpty {
+                onActiveSpace = spaceMembership.isOnActiveSpace(wid)
             } else {
                 onActiveSpace = onScreenIDs.contains(wid) || (!attrs.isMinimized && !app.isHidden && attrs.isFullscreen)
             }

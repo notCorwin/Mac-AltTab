@@ -29,8 +29,15 @@ public final class WindowObserverManager {
     private var pendingAttachPIDs = Set<pid_t>()
     private var workspaceTokens: [NSObjectProtocol] = []
     private var selfWindowTokens: [NSObjectProtocol] = []
+    private var windowServerSubscription: PrivateAPIs.WindowServerNotifySubscription?
+    private var windowServerDebounceTask: Task<Void, Never>?
     private var isStarted = false
     private var lastFocusedWindowID: CGWindowID?
+
+    /// Returns whether low-level SkyLight WindowServer notifications are actively subscribed.
+    public var hasWindowServerNotifications: Bool {
+        windowServerSubscription != nil
+    }
 
     /// Called whenever a regular window becomes focused so subscribers can proactively snapshot it.
     public var onWindowFocused: ((CGWindowID) -> Void)?
@@ -108,7 +115,11 @@ public final class WindowObserverManager {
             }
         )
 
-        for name in [NSWorkspace.didHideApplicationNotification, NSWorkspace.didUnhideApplicationNotification] {
+        for name in [
+            NSWorkspace.didHideApplicationNotification,
+            NSWorkspace.didUnhideApplicationNotification,
+            NSWorkspace.activeSpaceDidChangeNotification
+        ] {
             workspaceTokens.append(
                 nc.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
                     Task { @MainActor [weak self] in
@@ -116,6 +127,13 @@ public final class WindowObserverManager {
                     }
                 }
             )
+        }
+
+        // Subscribe to WindowServer SkyLight notifications (coalesced via DispatchSourceUserDataOr
+        // + 80ms debounce) so window lifecycle/order/Space changes trigger immediate cache refresh
+        // without 1Hz background polling.
+        windowServerSubscription = PrivateAPIs.registerWindowServerNotifications { [weak self] _ in
+            self?.handleWindowServerCoalescedEvent()
         }
 
         // Observe in-process standard NSWindow lifecycle via NotificationCenter instead of AXObserver
@@ -172,6 +190,10 @@ public final class WindowObserverManager {
         guard isStarted else { return }
         isStarted = false
         pendingAttachPIDs.removeAll()
+        windowServerDebounceTask?.cancel()
+        windowServerDebounceTask = nil
+        windowServerSubscription?.invalidate()
+        windowServerSubscription = nil
 
         let nc = NSWorkspace.shared.notificationCenter
         for token in workspaceTokens {
@@ -264,6 +286,20 @@ public final class WindowObserverManager {
     private func handleSelfWindowStateChanged(_ window: NSWindow) {
         guard isStarted, WindowDiscovery.isSwitchableSelfWindow(window) else { return }
         onWindowsChanged?()
+    }
+
+    private func handleWindowServerCoalescedEvent() {
+        guard isStarted else { return }
+        // Coalesce rapid WindowServer bursts (e.g. animations / multi-window reorder) into a single
+        // metadata refresh so event-driven updates never cause CPU spikes.
+        guard windowServerDebounceTask == nil else { return }
+        windowServerDebounceTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(80))
+            guard let self else { return }
+            self.windowServerDebounceTask = nil
+            guard self.isStarted else { return }
+            self.onWindowsChanged?()
+        }
     }
 
     private func resolveFocusedWindowOffMain(for pid: pid_t, notifyCallbacks: Bool) {

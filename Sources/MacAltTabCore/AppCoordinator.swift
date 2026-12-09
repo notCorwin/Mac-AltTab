@@ -343,13 +343,16 @@ public final class AppCoordinator {
         }
     }
 
-    /// Keeps the reconciled window list metadata continuously warm off the main thread while the switcher is closed.
+    /// Keeps the reconciled window list metadata warm off the main thread while the switcher is closed.
+    /// When SkyLight WindowServer notifications are active, drops to a low-frequency 15s safety-net interval
+    /// (cutting idle wakeups by >93%), falling back to 1s only if WindowServer notify registration failed.
     /// Performs ZERO pixel/screen capture in the background so macOS never shows a persistent recording indicator.
     private func startBackgroundFreshnessKeeper() {
         backgroundFreshnessTask?.cancel()
+        let intervalMs = observerManager.hasWindowServerNotifications ? 15_000 : 1_000
         backgroundFreshnessTask = Task { [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(for: .milliseconds(1000))
+                try? await Task.sleep(for: .milliseconds(intervalMs))
                 guard !Task.isCancelled, let self else { break }
                 guard !self.session.isActive, let cached = self.cachedSnapshot else {
                     continue

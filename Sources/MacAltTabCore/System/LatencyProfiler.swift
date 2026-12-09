@@ -206,7 +206,10 @@ public enum LatencyBenchmark {
         log("AXIsProcessTrusted: \(hasAX)")
         log("CGPreflightScreenCaptureAccess: \(hasSC)")
         log("supportsSpaceInspection: \(PrivateAPIs.supportsSpaceInspection)")
+        log("supportsBatchSpaceInspection: \(PrivateAPIs.supportsBatchSpaceInspection)")
         log("supportsHardwareCapture: \(PrivateAPIs.supportsHardwareCapture)")
+        log("supportsWindowServerNotifications: \(PrivateAPIs.supportsWindowServerNotifications)")
+        log("supportsRemoteAXToken: \(PrivateAPIs.supportsRemoteAXToken)")
 
         let discovery = WindowDiscovery()
         let mru = MRUTracker()

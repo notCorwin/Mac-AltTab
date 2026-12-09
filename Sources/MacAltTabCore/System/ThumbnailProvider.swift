@@ -1,6 +1,7 @@
 import AppKit
 import CoreGraphics
 import Foundation
+import os
 @preconcurrency import ScreenCaptureKit
 
 /// Telemetry returned when a switcher thumbnail refresh cycle completes.
@@ -1178,45 +1179,53 @@ public final class ThumbnailProvider {
                 }
             }
 
-            // Cap concurrent WindowServer capture workers at 3 to minimize Mach IPC / WindowServer
-            // lock contention while still overlapping CPU downscaling with GPU readback.
-            let maxWorkers = min(3, requests.count)
+            // Pipeline blocking SkyLight Mach IPC + native-BGRA downscale/trim directly on GCD's
+            // blocking-friendly concurrent pool (up to 6 workers), avoiding Swift cooperative-pool
+            // starvation and overlapping GPU readback with CPU processing (~2x faster than single-array
+            // serial CGSHWCaptureWindowList or 3-worker Swift TaskGroup).
+            final class OutcomeSlots: @unchecked Sendable {
+                var results: [WindowOutcome]
+                let nextIndex = OSAllocatedUnfairLock<Int>(initialState: 0)
+                init(count: Int) { self.results = Array(repeating: .cancelled, count: count) }
+            }
+            let slots = OutcomeSlots(count: requests.count)
+            let workerCount = min(6, requests.count)
+            let isTaskCancelled: @Sendable () -> Bool = { Task.isCancelled }
+
+            DispatchQueue.concurrentPerform(iterations: workerCount) { _ in
+                while !isTaskCancelled() {
+                    let idx = slots.nextIndex.withLock { cur -> Int in
+                        let i = cur
+                        if cur < requests.count { cur += 1 }
+                        return i
+                    }
+                    guard idx < requests.count else { break }
+                    slots.results[idx] = captureAndProcess(requests[idx])
+                }
+            }
+
+            if Task.isCancelled {
+                return HardwareCaptureBatchOutcome(processedCGs: [:], stageManagerOffStage: [], unavailable: [], blank: [])
+            }
+
             var out: [CGWindowID: CGImage] = [:]
             out.reserveCapacity(requests.count)
             var stageManagerOffStage = Set<CGWindowID>()
             var unavailable = Set<CGWindowID>()
             var blank = Set<CGWindowID>()
 
-            await withTaskGroup(of: WindowOutcome.self) { group in
-                var nextIndex = 0
-
-                func enqueueNext() {
-                    guard nextIndex < requests.count, !Task.isCancelled else { return }
-                    let entry = requests[nextIndex]
-                    nextIndex += 1
-                    group.addTask(priority: .userInitiated) {
-                        captureAndProcess(entry)
-                    }
-                }
-
-                for _ in 0..<maxWorkers {
-                    enqueueNext()
-                }
-
-                for await outcome in group {
-                    enqueueNext()
-                    switch outcome {
-                    case .processed(let wid, let img):
-                        out[wid] = img
-                    case .blank(let wid):
-                        blank.insert(wid)
-                    case .stageManagerOffStage(let wid):
-                        stageManagerOffStage.insert(wid)
-                    case .unavailable(let wid):
-                        unavailable.insert(wid)
-                    case .cancelled:
-                        break
-                    }
+            for outcome in slots.results {
+                switch outcome {
+                case .processed(let wid, let img):
+                    out[wid] = img
+                case .blank(let wid):
+                    blank.insert(wid)
+                case .stageManagerOffStage(let wid):
+                    stageManagerOffStage.insert(wid)
+                case .unavailable(let wid):
+                    unavailable.insert(wid)
+                case .cancelled:
+                    break
                 }
             }
 
