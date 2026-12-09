@@ -59,7 +59,7 @@ public final class AppCoordinator {
         self.viewModel = SwitcherViewModel()
         self.panelController = SwitcherPanelController(viewModel: viewModel)
         self.preferencesWindow = PreferencesWindowController(preferences: preferences, permissions: permissions)
-        self.statusBarController = StatusBarController(preferences: preferences, permissions: permissions)
+        self.statusBarController = StatusBarController(permissions: permissions)
         self.latencyProfiler = LatencyProfiler()
 
         wireCallbacks()
@@ -229,24 +229,9 @@ public final class AppCoordinator {
     }
 
     private func bindPreferences() {
-        interceptor.isEnabled = preferences.isEnabled
-        interceptor.triggerModifier = preferences.triggerModifier
-
-        preferences.$isEnabled
-            .sink { [weak self] enabled in
-                self?.interceptor.isEnabled = enabled
-                if !enabled {
-                    self?.cancelSession()
-                }
-            }
-            .store(in: &cancellables)
-
-        preferences.$triggerModifier
-            .sink { [weak self] modifier in
-                self?.interceptor.triggerModifier = modifier
-                self?.viewModel.triggerSymbol = modifier.symbol
-            }
-            .store(in: &cancellables)
+        interceptor.isEnabled = true
+        interceptor.triggerModifier = .command
+        viewModel.triggerSymbol = TriggerModifier.command.symbol
 
         preferences.$showThumbnails
             .sink { [weak self] enabled in
@@ -431,7 +416,7 @@ public final class AppCoordinator {
             columns: columns,
             cardSize: preferences.cardSize,
             showThumbnails: preferences.showThumbnails,
-            triggerSymbol: preferences.triggerModifier.symbol
+            triggerSymbol: TriggerModifier.command.symbol
         )
 
         panelController.show(on: preferences.screenTarget)

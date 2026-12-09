@@ -40,13 +40,13 @@ public final class PreferencesWindowController: NSObject, NSWindowDelegate {
             let hosting = NSHostingController(rootView: contentView)
 
             let newWindow = NSWindow(
-                contentRect: NSRect(x: 0, y: 0, width: 520, height: 580),
+                contentRect: NSRect(x: 0, y: 0, width: 520, height: 520),
                 styleMask: [.titled, .closable, .miniaturizable, .resizable],
                 backing: .buffered,
                 defer: false
             )
             newWindow.title = "Mac AltTab 设置"
-            newWindow.minSize = NSSize(width: 480, height: 520)
+            newWindow.minSize = NSSize(width: 480, height: 460)
             newWindow.level = .normal
             newWindow.collectionBehavior = [.primary, .managed, .participatesInCycle]
             newWindow.delegate = self
@@ -99,13 +99,12 @@ public struct PreferencesView: View {
     public var body: some View {
         Form {
             permissionsSection
-            shortcutSection
             windowBehaviorSection
             appearanceSection
             systemSection
         }
         .formStyle(.grouped)
-        .frame(minWidth: 480, minHeight: 520)
+        .frame(minWidth: 480, minHeight: 460)
         .onAppear {
             permissions.refreshStatus()
             launchAtLogin = SMAppService.mainApp.status == .enabled
@@ -167,24 +166,6 @@ public struct PreferencesView: View {
             .padding(.vertical, 2)
         } header: {
             Text("系统权限")
-        }
-    }
-
-    private var shortcutSection: some View {
-        Section {
-            Toggle("启用逐窗口切换拦截", isOn: $preferences.isEnabled)
-
-            Picker("切换快捷键", selection: $preferences.triggerModifier) {
-                ForEach(TriggerModifier.allCases) { mod in
-                    Text(mod.displayName).tag(mod)
-                }
-            }
-        } header: {
-            Text("快捷键与响应")
-        } footer: {
-            Text("按住 \(preferences.triggerModifier.symbol)+Tab 立即弹出切换面板，并用 Tab / 方向键遍历所有窗口；快速轻按并松开可在最近两个窗口间切换。")
-                .font(.caption)
-                .foregroundStyle(.secondary)
         }
     }
 

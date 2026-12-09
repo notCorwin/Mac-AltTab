@@ -122,6 +122,14 @@ struct SwitcherSessionTests {
         #expect(esc.consumeEvent == true)
     }
 
+    @Test("HotkeyInterceptor defaults to enabled with Command + Tab")
+    @MainActor
+    func hotkeyInterceptorDefaults() {
+        let interceptor = HotkeyInterceptor()
+        #expect(interceptor.isEnabled == true)
+        #expect(interceptor.triggerModifier == .command)
+    }
+
     @Test("SwitcherLayout always centers panel deterministically inside visible screen bounds")
     func switcherLayoutCentering() {
         let visible = CGRect(x: 0, y: 40, width: 1512, height: 900)

@@ -76,8 +76,6 @@ public final class AppPreferences: ObservableObject {
     public static let shared = AppPreferences()
 
     private enum Keys {
-        static let isEnabled = "MacAltTab.isEnabled"
-        static let triggerModifier = "MacAltTab.triggerModifier"
         static let showThumbnails = "MacAltTab.showThumbnails"
         static let includeMinimized = "MacAltTab.includeMinimized"
         static let minimizedAtEnd = "MacAltTab.minimizedAtEnd"
@@ -87,14 +85,6 @@ public final class AppPreferences: ObservableObject {
     }
 
     private let defaults: UserDefaults
-
-    @Published public var isEnabled: Bool {
-        didSet { defaults.set(isEnabled, forKey: Keys.isEnabled) }
-    }
-
-    @Published public var triggerModifier: TriggerModifier {
-        didSet { defaults.set(triggerModifier.rawValue, forKey: Keys.triggerModifier) }
-    }
 
     @Published public var showThumbnails: Bool {
         didSet { defaults.set(showThumbnails, forKey: Keys.showThumbnails) }
@@ -122,8 +112,6 @@ public final class AppPreferences: ObservableObject {
 
     public init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
-        self.isEnabled = defaults.object(forKey: Keys.isEnabled) as? Bool ?? true
-        self.triggerModifier = TriggerModifier(rawValue: defaults.string(forKey: Keys.triggerModifier) ?? "") ?? .command
         self.showThumbnails = defaults.object(forKey: Keys.showThumbnails) as? Bool ?? true
         self.includeMinimized = defaults.object(forKey: Keys.includeMinimized) as? Bool ?? true
         self.minimizedAtEnd = defaults.object(forKey: Keys.minimizedAtEnd) as? Bool ?? true
