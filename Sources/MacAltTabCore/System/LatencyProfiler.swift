@@ -241,9 +241,45 @@ public enum LatencyBenchmark {
         let activeID = snapshot.activeWindowID ?? allIDs.first
         let targetThumbSize = CardSizePreset.regular.thumbnailPixelSize
 
+        // Pre-stage real initial layout off the hotkey critical path (matches AppCoordinator.start(), ZERO capture)
+        let seededInitial = mru.sort(windows: snapshot.windows, minimizedAtEnd: true, activeWindowID: snapshot.activeWindowID)
+        if !seededInitial.isEmpty {
+            let tPrestage0 = nowNs()
+            let prestagedItems = seededInitial.map { win in
+                SwitcherWindowItem(
+                    info: win,
+                    appIcon: iconCache[win.pid] ?? fallbackIcon,
+                    thumbnail: nil
+                )
+            }
+            let prestagedCols = panelController.computeColumns(
+                itemCount: prestagedItems.count,
+                screenTarget: .mouseScreen,
+                cardSize: .regular
+            )
+            panelController.prestageLayout(
+                items: prestagedItems,
+                columns: prestagedCols,
+                cardSize: .regular,
+                showThumbnails: true,
+                triggerSymbol: "⌘",
+                screenTarget: .mouseScreen
+            )
+            let tPrestage1 = nowNs()
+            log(String(format: "Startup panelController.prestageLayout(): %.2fms", ms(tPrestage0, tPrestage1)))
+            // Let the startup RunLoop settle after hidden pre-staging (mirrors real app idle time before first Cmd+Tab)
+            try? await Task.sleep(for: .milliseconds(50))
+        }
+
         // Helper executing the exact production AppCoordinator.beginSession() sequence + CA render commit.
+        enum ReconcileMode {
+            case freshPreReconciled
+            case staleWhileRevalidate
+            case syncFallback
+        }
+
         func runSession(
-            preReconciled: DiscoveredWindows?,
+            reconcileMode: ReconcileMode,
             activeFreshnessMs: Double,
             backgroundFreshnessMs: Double
         ) async -> (dispatch: Double, reconcile: Double, show: Double, syncFirstPaint: Double, primaryRender: Double, thumbsData: Double, renderCommit: Double, stats: ThumbnailRefreshStats?) {
@@ -254,17 +290,25 @@ public enum LatencyBenchmark {
             let tAfterDispatch = nowNs()
 
             let fast: DiscoveredWindows
-            if let preReconciled {
-                fast = preReconciled
-            } else {
+            let trustedActiveID: CGWindowID?
+            var swrTask: Task<Void, Never>?
+            switch reconcileMode {
+            case .freshPreReconciled:
+                fast = snapshot
+                trustedActiveID = snapshot.activeWindowID
+            case .staleWhileRevalidate:
+                fast = snapshot
+                trustedActiveID = nil
+            case .syncFallback:
                 fast = discovery.fastReconcile(
                     cached: snapshot,
                     includeMinimized: true,
                     includeAllSpaces: true,
                     mruHeadWindowID: mru.snapshot.first
                 )
+                trustedActiveID = fast.activeWindowID
             }
-            let ordered = mru.sort(windows: fast.windows, minimizedAtEnd: true, activeWindowID: fast.activeWindowID)
+            let ordered = mru.sort(windows: fast.windows, minimizedAtEnd: true, activeWindowID: trustedActiveID)
             let tAfterReconcile = nowNs()
 
             let items: [SwitcherWindowItem] = ordered.map { win in
@@ -287,7 +331,7 @@ public enum LatencyBenchmark {
             let task = thumbnailProvider.refreshThumbnailsBatch(
                 for: ordered.map(\.id),
                 onScreenWindowIDs: fast.onScreenWindowIDs,
-                activeWindowID: fast.activeWindowID ?? ordered.first?.id,
+                activeWindowID: trustedActiveID ?? ordered.first?.id,
                 windowSizes: windowSizes,
                 stageManagerOffStageIDs: fast.stageManagerOffStageWindowIDs,
                 activeFreshnessMs: activeFreshnessMs,
@@ -322,6 +366,18 @@ public enum LatencyBenchmark {
             state.panelShown = true
             let tAfterShow = nowNs()
 
+            if case .staleWhileRevalidate = reconcileMode {
+                let mruHead = mru.snapshot.first
+                swrTask = Task {
+                    _ = await discovery.fastReconcileAsync(
+                        cached: snapshot,
+                        includeMinimized: true,
+                        includeAllSpaces: true,
+                        mruHeadWindowID: mruHead
+                    )
+                }
+            }
+
             await task.value
             if state.thumbsDataNs == 0 {
                 state.thumbsDataNs = nowNs()
@@ -332,6 +388,7 @@ public enum LatencyBenchmark {
             if state.primaryRenderNs == 0 {
                 state.primaryRenderNs = tRenderDone
             }
+            swrTask?.cancel()
             panelController.hide()
             CATransaction.flush()
 
@@ -350,14 +407,14 @@ public enum LatencyBenchmark {
         // Cold start: very first Cmd+Tab with empty thumbnail cache (matches real launch behavior)
         if hasSC && !allIDs.isEmpty {
             let cold = await runSession(
-                preReconciled: snapshot,
+                reconcileMode: .freshPreReconciled,
                 activeFreshnessMs: 600,
                 backgroundFreshnessMs: 60_000
             )
             log(String(
-                format: "COLD START (first Cmd+Tab, %d wins): dispatch=%.2fms reconcile=%.2fms show=%.2fms firstPaint=%.2fms thumbsData=%.2fms renderDone=%.2fms (fresh=%d hw=%d)",
+                format: "COLD START (first Cmd+Tab, %d wins): dispatch=%.2fms reconcile=%.2fms show=%.2fms firstPaint=%.2fms wave1Render=%.2fms thumbsData=%.2fms renderDone=%.2fms (fresh=%d hw=%d)",
                 allIDs.count, cold.dispatch, cold.reconcile, cold.show, cold.syncFirstPaint,
-                cold.thumbsData, cold.renderCommit,
+                cold.primaryRender, cold.thumbsData, cold.renderCommit,
                 cold.stats?.alreadyFreshCount ?? 0, cold.stats?.hwCapturedCount ?? 0
             ))
 
@@ -398,16 +455,16 @@ public enum LatencyBenchmark {
         }
         log("Isolated fastReconcile (15 runs): \(summarize(isolatedFast))")
 
-        // Real production scenarios (Plan A: zero background capture, 60s background freshness, 2-wave refresh):
-        // 1. normal_daily_switch_under_60s: typical 0.6s-60s switch, only active window recaptured (hw=1)
-        // 2. missed_prereconcile_daily_switch: sync fastReconcile + active window recapture (hw=1)
+        // Real production scenarios (Plan A + SWR pre-reconcile + prestaged cold layout):
+        // 1. normal_daily_switch_under_60s: typical 0.6s-60s switch, fresh pre-reconcile + hw=1
+        // 2. stale_prereconcile_swr_daily_switch: dirty pre-reconcile (e.g. right after window change), SWR + async reconcile + hw=1
         // 3. long_idle_over_60s_two_wave: >60s idle, Wave 1 active ready fast + Wave 2 stale background refresh
         // 4. rapid_under_600ms_all_cached: <600ms repeat, 100% cache hit (hw=0)
-        let scenarios: [(name: String, preReconcile: Bool, activeFresh: Double, bgFresh: Double)] = [
-            ("normal_daily_switch_under_60s", true, 0, 60_000),
-            ("missed_prereconcile_daily_switch", false, 0, 60_000),
-            ("long_idle_over_60s_two_wave", true, 0, 0),
-            ("rapid_under_600ms_all_cached", true, 60_000, 60_000)
+        let scenarios: [(name: String, mode: ReconcileMode, activeFresh: Double, bgFresh: Double)] = [
+            ("normal_daily_switch_under_60s", .freshPreReconciled, 0, 60_000),
+            ("stale_prereconcile_swr_daily_switch", .staleWhileRevalidate, 0, 60_000),
+            ("long_idle_over_60s_two_wave", .freshPreReconciled, 0, 0),
+            ("rapid_under_600ms_all_cached", .freshPreReconciled, 60_000, 60_000)
         ]
 
         for scenario in scenarios {
@@ -423,7 +480,7 @@ public enum LatencyBenchmark {
             for _ in 0..<15 {
                 try? await Task.sleep(for: .milliseconds(25))
                 let res = await runSession(
-                    preReconciled: scenario.preReconcile ? snapshot : nil,
+                    reconcileMode: scenario.mode,
                     activeFreshnessMs: scenario.activeFresh,
                     backgroundFreshnessMs: scenario.bgFresh
                 )

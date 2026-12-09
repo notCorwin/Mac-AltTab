@@ -31,9 +31,9 @@ public final class AppCoordinator {
 
     private var session = SwitcherSession()
     private var cachedSnapshot: DiscoveredWindows?
-    private var preReconciledSnapshot: DiscoveredWindows?
-    private var preReconciledAtNs: UInt64 = 0
+    private var preReconcileState = PreReconcileState()
     private var preReconcileTask: Task<Void, Never>?
+    private var activeSessionFastReconcileTask: Task<Void, Never>?
     private var cachedAXElements: [CGWindowID: AXUIElement] = [:]
     private var appIconCache: [pid_t: NSImage] = [:]
     private var pendingIconPIDs = Set<pid_t>()
@@ -104,14 +104,17 @@ public final class AppCoordinator {
             }
         }
 
-        // Warm up initial window snapshot, app icons, MRU order, and live thumbnails asynchronously
+        // Warm up initial window snapshot, app icons, MRU order, and prestaged HUD layout asynchronously
+        // (ZERO screen capture on startup).
         Task { [weak self] in
             guard let self else { return }
+            let startedAtNs = DispatchTime.now().uptimeNanoseconds
             let initial = await self.discovery.discoverAsync(
                 includeMinimized: self.preferences.includeMinimized,
                 includeAllSpaces: self.preferences.includeAllSpaces
             )
             self.cachedSnapshot = initial
+            self.preReconcileState.store(initial, capturedAtNs: startedAtNs)
             let seeded = self.mruTracker.sort(
                 windows: initial.windows,
                 minimizedAtEnd: self.preferences.minimizedAtEnd,
@@ -120,6 +123,28 @@ public final class AppCoordinator {
             let uniquePIDs = Array(Set(seeded.map(\.pid)))
             self.warmIconsAsync(for: uniquePIDs)
             self.thumbnailProvider.updateStageManagerOffStage(initial.stageManagerOffStageWindowIDs)
+            if !self.session.isActive, !seeded.isEmpty {
+                let prestagedItems = seeded.map { win in
+                    SwitcherWindowItem(
+                        info: win,
+                        appIcon: self.nonBlockingIconForApp(pid: win.pid),
+                        thumbnail: nil
+                    )
+                }
+                let cols = self.panelController.computeColumns(
+                    itemCount: prestagedItems.count,
+                    screenTarget: self.preferences.screenTarget,
+                    cardSize: self.preferences.cardSize
+                )
+                self.panelController.prestageLayout(
+                    items: prestagedItems,
+                    columns: cols,
+                    cardSize: self.preferences.cardSize,
+                    showThumbnails: self.preferences.showThumbnails,
+                    triggerSymbol: TriggerModifier.command.symbol,
+                    screenTarget: self.preferences.screenTarget
+                )
+            }
         }
 
         if permissions.hasAccessibility {
@@ -172,12 +197,17 @@ public final class AppCoordinator {
 
         observerManager.onWindowFocused = { [weak self] wid in
             guard let self, !self.session.isActive else { return }
+            self.preReconcileState.recordFocusChange(atNs: DispatchTime.now().uptimeNanoseconds)
             self.thumbnailProvider.markWindowActive(wid)
+            self.triggerAsyncPreReconcile(minIntervalMs: 60)
         }
 
         observerManager.onWindowsChanged = { [weak self] in
             guard let self, !self.session.isActive else { return }
-            self.preReconciledAtNs = 0
+            // Stale-while-revalidate: mark dirty without wiping the cached snapshot so Cmd+Tab
+            // never blocks on synchronous fastReconcile, and immediately refresh off the main thread.
+            self.preReconcileState.markDirty()
+            self.triggerAsyncPreReconcile(force: true)
             self.scheduleBackgroundDiscoveryRefresh(delayMs: 150)
         }
 
@@ -311,28 +341,33 @@ public final class AppCoordinator {
     /// Intentionally performs ZERO screen capture so routine Cmd+C/V/S shortcuts never trigger macOS privacy indicators.
     private func handleTriggerModifierDown() {
         guard !session.isActive else { return }
+        triggerAsyncPreReconcile(minIntervalMs: 120)
+    }
 
-        // Pre-reconcile CGWindowList off the main thread so Cmd+Tab can skip synchronous WindowServer IPC
+    private func triggerAsyncPreReconcile(force: Bool = false, minIntervalMs: Double = 120) {
+        guard !session.isActive else { return }
         let now = DispatchTime.now().uptimeNanoseconds
-        if preReconciledAtNs == 0 || Double(now - preReconciledAtNs) / 1_000_000.0 >= 120 {
-            preReconcileTask?.cancel()
-            let cached = cachedSnapshot
-            let includeMinimized = preferences.includeMinimized
-            let includeAllSpaces = preferences.includeAllSpaces
-            let mruHead = mruTracker.snapshot.first
-            preReconcileTask = Task { [weak self] in
-                guard let self else { return }
-                let reconciled = await self.discovery.fastReconcileAsync(
-                    cached: cached,
-                    includeMinimized: includeMinimized,
-                    includeAllSpaces: includeAllSpaces,
-                    mruHeadWindowID: mruHead
-                )
-                guard !Task.isCancelled, !self.session.isActive else { return }
-                self.preReconciledSnapshot = reconciled
-                self.preReconciledAtNs = DispatchTime.now().uptimeNanoseconds
-                self.thumbnailProvider.updateStageManagerOffStage(reconciled.stageManagerOffStageWindowIDs)
-            }
+        guard force || preReconcileState.shouldTriggerAsyncRefresh(nowNs: now, minIntervalMs: minIntervalMs) else {
+            return
+        }
+
+        preReconcileTask?.cancel()
+        let cached = cachedSnapshot ?? preReconcileState.snapshot
+        let includeMinimized = preferences.includeMinimized
+        let includeAllSpaces = preferences.includeAllSpaces
+        let mruHead = mruTracker.snapshot.first
+        let startedAtNs = now
+        preReconcileTask = Task { [weak self] in
+            guard let self else { return }
+            let reconciled = await self.discovery.fastReconcileAsync(
+                cached: cached,
+                includeMinimized: includeMinimized,
+                includeAllSpaces: includeAllSpaces,
+                mruHeadWindowID: mruHead
+            )
+            guard !Task.isCancelled, !self.session.isActive else { return }
+            self.preReconcileState.store(reconciled, capturedAtNs: startedAtNs)
+            self.thumbnailProvider.updateStageManagerOffStage(reconciled.stageManagerOffStageWindowIDs)
         }
     }
 
@@ -348,6 +383,7 @@ public final class AppCoordinator {
                     continue
                 }
 
+                let startedAtNs = DispatchTime.now().uptimeNanoseconds
                 let reconciled = await self.discovery.fastReconcileAsync(
                     cached: cached,
                     includeMinimized: self.preferences.includeMinimized,
@@ -355,8 +391,7 @@ public final class AppCoordinator {
                     mruHeadWindowID: self.mruTracker.snapshot.first
                 )
                 guard !Task.isCancelled, !self.session.isActive else { continue }
-                self.preReconciledSnapshot = reconciled
-                self.preReconciledAtNs = DispatchTime.now().uptimeNanoseconds
+                self.preReconcileState.store(reconciled, capturedAtNs: startedAtNs)
                 self.thumbnailProvider.updateStageManagerOffStage(reconciled.stageManagerOffStageWindowIDs)
             }
         }
@@ -366,30 +401,43 @@ public final class AppCoordinator {
         let beginStartNs = DispatchTime.now().uptimeNanoseconds
         preReconcileTask?.cancel()
         preReconcileTask = nil
+        activeSessionFastReconcileTask?.cancel()
+        activeSessionFastReconcileTask = nil
 
-        // Fast path: reuse a freshly pre-reconciled snapshot from modifier-down or background keeper (<1200ms old)
-        // in <0.1ms (invalidated immediately on any window/app event), or perform a single-call live fastReconcile (~1.5ms).
+        // Stale-while-revalidate fast path:
+        // - Fresh snapshot: reuse directly in <0.1ms with zero extra IPC.
+        // - Stale/dirty snapshot: reuse immediately in <0.1ms (never blocking main thread for 20-58ms)
+        //   while launching an immediate off-main-thread fastReconcileAsync to reconcile any live changes.
+        // - No snapshot at all (earliest startup): fall back to synchronous fastReconcile.
         let fast: DiscoveredWindows
-        if let pre = preReconciledSnapshot,
-           preReconciledAtNs > 0,
-           Double(beginStartNs - preReconciledAtNs) / 1_000_000.0 <= 1200 {
-            fast = pre
-        } else {
+        let trustedActiveWindowID: CGWindowID?
+        let needsImmediateAsyncReconcile: Bool
+        switch preReconcileState.resolveForSession(nowNs: beginStartNs, fallbackCached: cachedSnapshot) {
+        case .fresh(let snap):
+            fast = snap
+            trustedActiveWindowID = snap.activeWindowID
+            needsImmediateAsyncReconcile = false
+        case .staleWhileRevalidate(let snap, let trustActive):
+            fast = snap
+            trustedActiveWindowID = trustActive ? snap.activeWindowID : nil
+            needsImmediateAsyncReconcile = true
+        case .syncRequired:
             fast = discovery.fastReconcile(
                 cached: cachedSnapshot,
                 includeMinimized: preferences.includeMinimized,
                 includeAllSpaces: preferences.includeAllSpaces,
                 mruHeadWindowID: mruTracker.snapshot.first
             )
+            trustedActiveWindowID = fast.activeWindowID
+            needsImmediateAsyncReconcile = false
+            preReconcileState.store(fast, capturedAtNs: beginStartNs)
         }
-        preReconciledSnapshot = nil
-        preReconciledAtNs = 0
         cachedAXElements = fast.axElements
 
         let ordered = mruTracker.sort(
             windows: fast.windows,
             minimizedAtEnd: preferences.minimizedAtEnd,
-            activeWindowID: fast.activeWindowID
+            activeWindowID: trustedActiveWindowID
         )
 
         guard !ordered.isEmpty else {
@@ -450,7 +498,7 @@ public final class AppCoordinator {
         if preferences.showThumbnails {
             let idsToCapture = ordered.map(\.id)
             let onScreenIDs = fast.onScreenWindowIDs
-            let activeID = fast.activeWindowID ?? ordered.first?.id
+            let activeID = trustedActiveWindowID ?? ordered.first?.id
             let windowSizes = Dictionary(uniqueKeysWithValues: ordered.map { ($0.id, $0.frame.size) })
             thumbnailTask = thumbnailProvider.refreshThumbnailsBatch(
                 for: idsToCapture,
@@ -514,6 +562,26 @@ public final class AppCoordinator {
             windowCount: ordered.count
         )
         hookState.sessionID = sessionID
+
+        // If we opened via stale-while-revalidate, run a lightweight off-main-thread fastReconcileAsync
+        // immediately so any window opened/closed milliseconds before Cmd+Tab reconciles right away.
+        if needsImmediateAsyncReconcile {
+            let baseCached = cachedSnapshot ?? fast
+            let mruHead = mruTracker.snapshot.first
+            let startedAtNs = DispatchTime.now().uptimeNanoseconds
+            activeSessionFastReconcileTask = Task { [weak self] in
+                guard let self else { return }
+                let liveFast = await self.discovery.fastReconcileAsync(
+                    cached: baseCached,
+                    includeMinimized: includeMinimized,
+                    includeAllSpaces: includeAllSpaces,
+                    mruHeadWindowID: mruHead
+                )
+                guard !Task.isCancelled else { return }
+                self.preReconcileState.store(liveFast, capturedAtNs: startedAtNs)
+                self.reconcileActiveSession(with: liveFast)
+            }
+        }
 
         // If thumbnails were already fresh (or disabled), mark completion now and start AX backfill immediately.
         // Otherwise AX discovery starts as soon as thumbnails complete so AX IPC never contends with WindowServer capture.
@@ -625,12 +693,14 @@ public final class AppCoordinator {
                 try? await Task.sleep(for: .milliseconds(delayMs))
             }
             guard !Task.isCancelled, let self, !self.session.isActive else { return }
+            let startedAtNs = DispatchTime.now().uptimeNanoseconds
             let snapshot = await self.discovery.discoverAsync(
                 includeMinimized: includeMinimized,
                 includeAllSpaces: includeAllSpaces
             )
             guard !Task.isCancelled else { return }
             self.cachedSnapshot = snapshot
+            self.preReconcileState.store(snapshot, capturedAtNs: startedAtNs)
             self.thumbnailProvider.updateStageManagerOffStage(snapshot.stageManagerOffStageWindowIDs)
             let uniquePIDs = Array(Set(snapshot.windows.map(\.pid)))
             self.warmIconsAsync(for: uniquePIDs)
@@ -639,6 +709,8 @@ public final class AppCoordinator {
 
     private func commitSession() {
         latencyProfiler.endSession()
+        activeSessionFastReconcileTask?.cancel()
+        activeSessionFastReconcileTask = nil
         activeSessionDiscoveryTask?.cancel()
         activeSessionDiscoveryTask = nil
         thumbnailTask?.cancel()
@@ -653,14 +725,18 @@ public final class AppCoordinator {
         cachedAXElements.removeAll()
 
         mruTracker.recordFocus(windowID: target.id)
+        preReconcileState.recordFocusChange(atNs: DispatchTime.now().uptimeNanoseconds)
         focusController.focus(window: target, axElement: axElement)
 
         thumbnailProvider.markWindowActive(target.id)
+        triggerAsyncPreReconcile(force: true)
         scheduleBackgroundDiscoveryRefresh(delayMs: 180)
     }
 
     private func cancelSession() {
         latencyProfiler.endSession()
+        activeSessionFastReconcileTask?.cancel()
+        activeSessionFastReconcileTask = nil
         activeSessionDiscoveryTask?.cancel()
         activeSessionDiscoveryTask = nil
         thumbnailTask?.cancel()
@@ -671,6 +747,7 @@ public final class AppCoordinator {
         session.cancel()
         cachedAXElements.removeAll()
         interceptor.isSwitcherActive = false
+        triggerAsyncPreReconcile(force: true)
         scheduleBackgroundDiscoveryRefresh(delayMs: 180)
     }
 
@@ -794,7 +871,7 @@ public final class AppCoordinator {
                 }
                 for (pid, icon) in captured {
                     self.appIconCache[pid] = icon
-                    if self.session.isActive {
+                    if self.session.isActive || !self.panelController.isVisible {
                         self.viewModel.updateAppIcon(icon, for: pid)
                     }
                 }

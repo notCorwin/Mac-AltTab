@@ -365,19 +365,21 @@ struct ThumbnailQualityTests {
         let onScreen = Set(windows)
         let baseNs: UInt64 = 100_000_000_000 // 100s monotonic baseline
 
-        // 1. Cold start (empty cache, visibleLimit = 4):
-        // Active + uncached visible cards go to Wave 1 (active first); uncached overflow goes to Wave 2.
+        // 1. Cold start (empty cache, visibleLimit = 4, window 104 off-screen):
+        // Active + uncached on-screen visible cards go to Wave 1 (active first);
+        // uncached off-screen visible cards and overflow go to Wave 2 so off-screen WindowServer stalls never block Wave 1.
+        let coldOnScreen = Set<CGWindowID>([101, 102, 103, 105, 106])
         let coldPlan = provider.planCaptureWaves(
             for: windows,
-            onScreenWindowIDs: onScreen,
+            onScreenWindowIDs: coldOnScreen,
             activeWindowID: 103,
             activeFreshnessMs: 600,
             backgroundFreshnessMs: 60_000,
             visibleLimit: 4,
             nowNs: baseNs
         )
-        #expect(coldPlan.priorityIDs == [103, 101, 102, 104])
-        #expect(coldPlan.deferredIDs == [105, 106])
+        #expect(coldPlan.priorityIDs == [103, 101, 102])
+        #expect(coldPlan.deferredIDs == [104, 105, 106])
 
         // Populate cache for all windows at baseNs
         for wid in windows {

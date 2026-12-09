@@ -847,7 +847,10 @@ public final class ThumbnailProvider {
                     priorityIDs.append(wid)
                 }
             } else if !hasCache {
-                if isVisible {
+                // Keep off-screen/minimized/other-Space uncached windows out of Wave 1:
+                // WindowServer can take 300-550ms to materialize a hidden window surface,
+                // which would otherwise stall all on-screen thumbnails on cold start.
+                if isVisible && onScreenWindowIDs.contains(wid) {
                     priorityIDs.append(wid)
                 } else {
                     overflowDeferredIDs.append(wid)

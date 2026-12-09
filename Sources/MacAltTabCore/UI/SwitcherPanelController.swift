@@ -94,10 +94,12 @@ public final class SwitcherPanelController {
 
         // Warm a realistic 2x3 multi-card grid with full footer hints so LazyVStack, HStack,
         // WindowCardView (selected + unselected), and shortcut badges are all initialized.
+        // Keep the warmed view graph mounted (never reset items to []) so SwiftUI does not tear down
+        // windowGrid + ScrollView + footerBar and pay a ~25-35ms rebuild cost on the first real Cmd+Tab.
         let dummyItems: [SwitcherWindowItem] = (1...6).map { idx in
             let info = WindowInfo(
-                id: CGWindowID(idx),
-                pid: 0,
+                id: CGWindowID(UInt32.max - UInt32(idx)),
+                pid: -1,
                 appName: "Warmup",
                 bundleIdentifier: nil,
                 title: "Warmup \(idx)",
@@ -109,10 +111,6 @@ public final class SwitcherPanelController {
             )
             return SwitcherWindowItem(info: info, appIcon: dummyIcon, thumbnail: dummyThumb)
         }
-
-        let savedItems = viewModel.items
-        let savedCols = viewModel.columns
-        let savedSelected = viewModel.selectedIndex
 
         let visible = (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame ?? CGRect(x: 0, y: 0, width: 1440, height: 900)
         let warmSize = SwitcherLayout.panelSize(
@@ -139,12 +137,58 @@ public final class SwitcherPanelController {
         hostingView.layoutSubtreeIfNeeded()
         hostingView.displayIfNeeded()
         panel.orderFrontRegardless()
+        panel.invalidateShadow()
+        lastShadowSize = warmFrame.size
         CATransaction.flush()
         panel.orderOut(nil)
+        panel.ignoresMouseEvents = false
+        panel.alphaValue = 1
+    }
 
-        viewModel.items = savedItems
-        viewModel.columns = savedCols
-        viewModel.selectedIndex = savedSelected
+    /// Pre-stages the real discovered window grid into the hidden panel off the hotkey critical path
+    /// (e.g., right after startup discovery completes) so the very first Cmd+Tab matches the exact
+    /// column count, card count, and window shadow size with zero cold layout/shadow penalty.
+    public func prestageLayout(
+        items: [SwitcherWindowItem],
+        columns: Int,
+        cardSize: CardSizePreset,
+        showThumbnails: Bool,
+        triggerSymbol: String,
+        screenTarget: SwitcherScreenTarget
+    ) {
+        guard !panel.isVisible, !items.isEmpty else { return }
+        let screen = targetScreen(for: screenTarget)
+        let visible = screen.visibleFrame
+        let size = SwitcherLayout.panelSize(
+            itemCount: items.count,
+            columns: columns,
+            cardSize: cardSize,
+            showThumbnails: showThumbnails,
+            visibleFrame: visible
+        )
+        let frame = SwitcherLayout.centeredFrame(size: size, in: visible)
+
+        panel.alphaValue = 0
+        panel.ignoresMouseEvents = true
+        viewModel.applySession(
+            items: items,
+            selectedIndex: min(1, max(0, items.count - 1)),
+            columns: columns,
+            cardSize: cardSize,
+            showThumbnails: showThumbnails,
+            triggerSymbol: triggerSymbol
+        )
+        panel.setFrame(frame, display: false)
+        hostingView.frame = NSRect(origin: .zero, size: frame.size)
+        hostingView.layoutSubtreeIfNeeded()
+        hostingView.displayIfNeeded()
+        panel.orderFrontRegardless()
+        if lastShadowSize != frame.size {
+            panel.invalidateShadow()
+            lastShadowSize = frame.size
+        }
+        CATransaction.flush()
+        panel.orderOut(nil)
         panel.ignoresMouseEvents = false
         panel.alphaValue = 1
     }
@@ -190,14 +234,20 @@ public final class SwitcherPanelController {
         panel.setFrame(frame, display: false)
         hostingView.frame = NSRect(origin: .zero, size: frame.size)
         hostingView.layoutSubtreeIfNeeded()
-        if lastShadowSize != frame.size {
-            panel.invalidateShadow()
+        let needsShadowInvalidation = lastShadowSize != frame.size
+        if needsShadowInvalidation {
             lastShadowSize = frame.size
         }
         panel.orderFrontRegardless()
 
-        // Defer global NSEvent monitor registration (~0.5-3ms) to the next RunLoop turn
-        // so the first frame commits to WindowServer immediately without waiting on event monitors.
+        // Defer window shadow recomputation and global NSEvent monitor registration (~0.5-3ms)
+        // to the next RunLoop turn so the first frame commits to WindowServer immediately.
+        if needsShadowInvalidation {
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.panel.isVisible else { return }
+                self.panel.invalidateShadow()
+            }
+        }
         if reinstallMonitors && outsideClickMonitor == nil && !pendingMonitorInstall {
             pendingMonitorInstall = true
             DispatchQueue.main.async { [weak self] in
