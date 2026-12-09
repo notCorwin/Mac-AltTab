@@ -10,6 +10,7 @@ public final class SwitcherPanelController {
     public let viewModel: SwitcherViewModel
 
     private var outsideClickMonitor: Any?
+    private var localOutsideClickMonitor: Any?
     private var globalMouseMoveMonitor: Any?
     private var localMouseMoveMonitor: Any?
     private var pointerHoverGate = PointerHoverGate()
@@ -40,6 +41,7 @@ public final class SwitcherPanelController {
         panel.backgroundColor = .clear
         panel.isOpaque = false
         panel.hasShadow = true
+        panel.canHide = false
         panel.hidesOnDeactivate = false
         panel.ignoresMouseEvents = false
         panel.acceptsMouseMovedEvents = true
@@ -216,6 +218,18 @@ public final class SwitcherPanelController {
             }
         }
 
+        localOutsideClickMonitor = NSEvent.addLocalMonitorForEvents(
+            matching: [.leftMouseDown, .rightMouseDown]
+        ) { [weak self] event in
+            MainActor.assumeIsolated {
+                guard let self, self.panel.isVisible else { return }
+                if event.window !== self.panel && !self.panel.frame.contains(NSEvent.mouseLocation) {
+                    self.onOutsideClick?()
+                }
+            }
+            return event
+        }
+
         globalMouseMoveMonitor = NSEvent.addGlobalMonitorForEvents(
             matching: [.mouseMoved]
         ) { [weak self] _ in
@@ -246,6 +260,10 @@ public final class SwitcherPanelController {
         if let monitor = outsideClickMonitor {
             NSEvent.removeMonitor(monitor)
             outsideClickMonitor = nil
+        }
+        if let monitor = localOutsideClickMonitor {
+            NSEvent.removeMonitor(monitor)
+            localOutsideClickMonitor = nil
         }
         if let monitor = globalMouseMoveMonitor {
             NSEvent.removeMonitor(monitor)

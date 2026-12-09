@@ -39,6 +39,19 @@ public final class WindowDiscovery: @unchecked Sendable {
         let isHidden: Bool
     }
 
+    private struct SelfWindowSnapshot: Sendable {
+        let wid: CGWindowID
+        let appName: String
+        let bundleIdentifier: String?
+        let title: String
+        let frame: CGRect
+        let isVisible: Bool
+        let isMiniaturized: Bool
+        let isHidden: Bool
+        let isOnActiveSpace: Bool
+        let isFullscreen: Bool
+    }
+
     private struct CGRecord: Sendable {
         let wid: CGWindowID
         let pid: pid_t
@@ -77,6 +90,20 @@ public final class WindowDiscovery: @unchecked Sendable {
 
     public init() {}
 
+    /// Returns whether an in-process AppKit `NSWindow` is a standard user-facing window
+    /// (such as Settings) eligible to appear in the switcher, excluding HUD `NSPanel`s and system chrome.
+    @MainActor
+    public static func isSwitchableSelfWindow(_ window: NSWindow) -> Bool {
+        guard !(window is NSPanel),
+              window.windowNumber > 0,
+              window.level == .normal,
+              window.styleMask.contains(.titled),
+              window.canBecomeMain else {
+            return false
+        }
+        return true
+    }
+
     /// Fast, non-blocking synchronous reconciliation using WindowServer CGWindowList + a cached
     /// AX snapshot. Performs ZERO cross-process AX IPC calls so the switcher HUD opens in ~2-4ms.
     @MainActor
@@ -86,12 +113,15 @@ public final class WindowDiscovery: @unchecked Sendable {
         includeAllSpaces: Bool = true,
         mruHeadWindowID: CGWindowID? = nil
     ) -> DiscoveredWindows {
-        let apps = snapshotRegularApps()
+        let (selfWindows, selfActiveID) = snapshotSelfWindows()
+        let apps = snapshotRegularApps(includeSelf: !selfWindows.isEmpty)
         let screenSizes = NSScreen.screens.map(\.frame.size)
         let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
         return performFastReconcile(
             cached: cached,
             apps: apps,
+            selfWindows: selfWindows,
+            selfActiveWindowID: selfActiveID,
             screenSizes: screenSizes,
             frontPID: frontPID,
             includeMinimized: includeMinimized,
@@ -109,13 +139,16 @@ public final class WindowDiscovery: @unchecked Sendable {
         includeAllSpaces: Bool = true,
         mruHeadWindowID: CGWindowID? = nil
     ) async -> DiscoveredWindows {
-        let apps = snapshotRegularApps()
+        let (selfWindows, selfActiveID) = snapshotSelfWindows()
+        let apps = snapshotRegularApps(includeSelf: !selfWindows.isEmpty)
         let screenSizes = NSScreen.screens.map(\.frame.size)
         let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
         return await Task.detached(priority: .userInitiated) { [self] in
             self.performFastReconcile(
                 cached: cached,
                 apps: apps,
+                selfWindows: selfWindows,
+                selfActiveWindowID: selfActiveID,
                 screenSizes: screenSizes,
                 frontPID: frontPID,
                 includeMinimized: includeMinimized,
@@ -131,13 +164,16 @@ public final class WindowDiscovery: @unchecked Sendable {
         includeMinimized: Bool = true,
         includeAllSpaces: Bool = true
     ) async -> DiscoveredWindows {
-        let apps = snapshotRegularApps()
+        let (selfWindows, selfActiveID) = snapshotSelfWindows()
+        let apps = snapshotRegularApps(includeSelf: !selfWindows.isEmpty)
         let screenSizes = NSScreen.screens.map(\.frame.size)
         let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
 
         return await Task.detached(priority: .userInitiated) { [self] in
             self.performFullDiscover(
                 apps: apps,
+                selfWindows: selfWindows,
+                selfActiveWindowID: selfActiveID,
                 screenSizes: screenSizes,
                 frontPID: frontPID,
                 includeMinimized: includeMinimized,
@@ -152,11 +188,14 @@ public final class WindowDiscovery: @unchecked Sendable {
         includeMinimized: Bool = true,
         includeAllSpaces: Bool = true
     ) -> DiscoveredWindows {
-        let apps = snapshotRegularApps()
+        let (selfWindows, selfActiveID) = snapshotSelfWindows()
+        let apps = snapshotRegularApps(includeSelf: !selfWindows.isEmpty)
         let screenSizes = NSScreen.screens.map(\.frame.size)
         let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
         return performFullDiscover(
             apps: apps,
+            selfWindows: selfWindows,
+            selfActiveWindowID: selfActiveID,
             screenSizes: screenSizes,
             frontPID: frontPID,
             includeMinimized: includeMinimized,
@@ -166,11 +205,16 @@ public final class WindowDiscovery: @unchecked Sendable {
 
     /// Queries the currently focused window ID of the frontmost application.
     public func currentFocusedWindowID() -> CGWindowID? {
-        guard AXIsProcessTrusted(),
-              let frontApp = NSWorkspace.shared.frontmostApplication,
-              frontApp.processIdentifier != selfPID else {
+        guard let frontApp = NSWorkspace.shared.frontmostApplication else {
             return nil
         }
+        if frontApp.processIdentifier == selfPID {
+            if Thread.isMainThread {
+                return MainActor.assumeIsolated { self.snapshotSelfWindows().activeWindowID }
+            }
+            return nil
+        }
+        guard AXIsProcessTrusted() else { return nil }
         return focusedWindowID(for: frontApp.processIdentifier)
     }
 
@@ -205,12 +249,78 @@ public final class WindowDiscovery: @unchecked Sendable {
     // MARK: - Core Implementations
 
     @MainActor
-    private func snapshotRegularApps() -> [AppSnapshot] {
-        NSWorkspace.shared.runningApplications.compactMap { app in
-            guard app.activationPolicy == .regular,
-                  app.processIdentifier != selfPID,
-                  !app.isTerminated else {
-                return nil
+    private func snapshotSelfWindows() -> (windows: [SelfWindowSnapshot], activeWindowID: CGWindowID?) {
+        guard let app = NSApp else { return ([], nil) }
+
+        let currentApp = NSRunningApplication.current
+        let appName = currentApp.localizedName
+            ?? (Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String)
+            ?? (Bundle.main.object(forInfoDictionaryKey: "CFBundleName") as? String)
+            ?? "Mac AltTab"
+        let bundleID = currentApp.bundleIdentifier ?? Bundle.main.bundleIdentifier
+        let isHidden = app.isHidden
+        let isRegular = app.activationPolicy() == .regular
+        let primaryHeight = NSScreen.screens.first?.frame.height ?? 0
+        let activeNSWindow = app.keyWindow ?? app.mainWindow
+        let hasSpaceAPI = PrivateAPIs.supportsSpaceInspection
+
+        var snapshots: [SelfWindowSnapshot] = []
+        var activeID: CGWindowID?
+
+        for win in app.windows {
+            guard Self.isSwitchableSelfWindow(win) else { continue }
+            let wid = CGWindowID(win.windowNumber)
+
+            // Exclude closed windows that remain resident in memory (isReleasedWhenClosed == false).
+            // When the app itself is hidden via Cmd+H, open windows temporarily report isVisible == false
+            // while remaining attached to their Space and keeping activationPolicy == .regular.
+            if !win.isVisible && !win.isMiniaturized {
+                guard isHidden && isRegular else { continue }
+                if hasSpaceAPI && PrivateAPIs.spaceIDs(for: wid).isEmpty {
+                    continue
+                }
+            }
+
+            let nsFrame = win.frame
+            let cgFrame = primaryHeight > 0
+                ? CGRect(
+                    x: nsFrame.origin.x,
+                    y: primaryHeight - nsFrame.maxY,
+                    width: nsFrame.width,
+                    height: nsFrame.height
+                )
+                : nsFrame
+
+            snapshots.append(SelfWindowSnapshot(
+                wid: wid,
+                appName: appName,
+                bundleIdentifier: bundleID,
+                title: win.title,
+                frame: cgFrame,
+                isVisible: win.isVisible,
+                isMiniaturized: win.isMiniaturized,
+                isHidden: isHidden,
+                isOnActiveSpace: win.isOnActiveSpace,
+                isFullscreen: win.styleMask.contains(.fullScreen)
+            ))
+
+            if win === activeNSWindow && !win.isMiniaturized && !isHidden {
+                activeID = wid
+            }
+        }
+
+        return (snapshots, activeID)
+    }
+
+    @MainActor
+    private func snapshotRegularApps(includeSelf: Bool) -> [AppSnapshot] {
+        var result: [AppSnapshot] = NSWorkspace.shared.runningApplications.compactMap { app in
+            let isSelf = app.processIdentifier == selfPID
+            guard !app.isTerminated else { return nil }
+            if isSelf {
+                guard includeSelf || app.activationPolicy == .regular else { return nil }
+            } else {
+                guard app.activationPolicy == .regular else { return nil }
             }
             return AppSnapshot(
                 pid: app.processIdentifier,
@@ -219,6 +329,18 @@ public final class WindowDiscovery: @unchecked Sendable {
                 isHidden: app.isHidden
             )
         }
+
+        if includeSelf && !result.contains(where: { $0.pid == selfPID }) {
+            let current = NSRunningApplication.current
+            result.append(AppSnapshot(
+                pid: selfPID,
+                localizedName: current.localizedName,
+                bundleIdentifier: current.bundleIdentifier ?? Bundle.main.bundleIdentifier,
+                isHidden: NSApp?.isHidden ?? current.isHidden
+            ))
+        }
+
+        return result
     }
 
     /// Detects whether a window's WindowServer `CGWindowBounds` represents a shrunken 3D-tilted
@@ -364,9 +486,109 @@ public final class WindowDiscovery: @unchecked Sendable {
         return (cgByID, cgRecordsInOrder, onScreenIDs, stageManagerStripRects)
     }
 
+    private func mergeSelfWindows(
+        _ selfWindows: [SelfWindowSnapshot],
+        cgByID: [CGWindowID: CGRecord],
+        onScreenIDs: Set<CGWindowID>,
+        stageManagerStripRects: [CGRect],
+        screenSizes: [CGSize],
+        hasSpaceAPI: Bool,
+        activeSpaces: Set<UInt64>,
+        includeMinimized: Bool,
+        includeAllSpaces: Bool,
+        windowByID: inout [CGWindowID: WindowInfo],
+        zOrderByID: inout [CGWindowID: Int],
+        stageManagerOffStageIDs: inout Set<CGWindowID>
+    ) {
+        for selfWin in selfWindows {
+            let cg = cgByID[selfWin.wid]
+            let isOnScreen = onScreenIDs.contains(selfWin.wid)
+            let isMinimized = selfWin.isMiniaturized && !isOnScreen
+            if isMinimized && !includeMinimized {
+                continue
+            }
+
+            let onActiveSpace: Bool
+            if isOnScreen {
+                onActiveSpace = true
+            } else if hasSpaceAPI && !activeSpaces.isEmpty {
+                let winSpaces = PrivateAPIs.spaceIDs(for: selfWin.wid)
+                onActiveSpace = !winSpaces.isDisjoint(with: activeSpaces)
+            } else {
+                onActiveSpace = selfWin.isOnActiveSpace
+            }
+
+            let isStageManagerStrip: Bool
+            if let cg, isOnScreen {
+                isStageManagerStrip = Self.isStageManagerStripBounds(
+                    cg.bounds,
+                    logicalSize: selfWin.frame.size,
+                    stripRects: stageManagerStripRects
+                )
+            } else {
+                isStageManagerStrip = false
+            }
+
+            let bounds: CGRect
+            if !isStageManagerStrip, let cg, cg.bounds.width > 1, cg.bounds.height > 1 {
+                bounds = cg.bounds
+            } else {
+                bounds = selfWin.frame
+            }
+
+            let candidate = WindowFilter.Candidate(
+                windowID: selfWin.wid,
+                pid: selfPID,
+                ownerBundleID: selfWin.bundleIdentifier,
+                isRegularApp: true,
+                layer: cg?.layer ?? 0,
+                alpha: cg?.alpha ?? 1.0,
+                bounds: bounds,
+                axRole: "AXWindow",
+                axSubrole: "AXStandardWindow",
+                isMinimized: isMinimized,
+                isHidden: selfWin.isHidden,
+                isOnActiveSpace: onActiveSpace
+            )
+
+            guard WindowFilter.shouldInclude(
+                candidate,
+                includeMinimized: includeMinimized,
+                includeAllSpaces: includeAllSpaces
+            ) else {
+                continue
+            }
+
+            if isStageManagerStrip {
+                stageManagerOffStageIDs.insert(selfWin.wid)
+            }
+
+            let title = selfWin.title.isEmpty ? (cg?.name ?? "") : selfWin.title
+            let isFullscreen = selfWin.isFullscreen || screenSizes.contains { size in
+                abs(bounds.width - size.width) < 4 && abs(bounds.height - size.height) < 4
+            }
+
+            windowByID[selfWin.wid] = WindowInfo(
+                id: selfWin.wid,
+                pid: selfPID,
+                appName: selfWin.appName,
+                bundleIdentifier: selfWin.bundleIdentifier,
+                title: title,
+                frame: bounds,
+                isMinimized: isMinimized,
+                isHidden: selfWin.isHidden,
+                isOnActiveSpace: onActiveSpace,
+                isFullscreen: isFullscreen
+            )
+            zOrderByID[selfWin.wid] = cg?.zOrder ?? Int.max
+        }
+    }
+
     private func performFastReconcile(
         cached: DiscoveredWindows?,
         apps: [AppSnapshot],
+        selfWindows: [SelfWindowSnapshot],
+        selfActiveWindowID: CGWindowID?,
         screenSizes: [CGSize],
         frontPID: pid_t?,
         includeMinimized: Bool,
@@ -385,9 +607,26 @@ public final class WindowDiscovery: @unchecked Sendable {
         var zOrderByID: [CGWindowID: Int] = [:]
         var stageManagerOffStageIDs = Set<CGWindowID>()
 
-        // 1. Reconcile cached windows against live CGWindowList & Space membership
+        // 0. Always merge authoritative in-process AppKit windows (zero AX IPC)
+        mergeSelfWindows(
+            selfWindows,
+            cgByID: cgByID,
+            onScreenIDs: onScreenIDs,
+            stageManagerStripRects: stageManagerStripRects,
+            screenSizes: screenSizes,
+            hasSpaceAPI: hasSpaceAPI,
+            activeSpaces: activeSpaces,
+            includeMinimized: includeMinimized,
+            includeAllSpaces: includeAllSpaces,
+            windowByID: &windowByID,
+            zOrderByID: &zOrderByID,
+            stageManagerOffStageIDs: &stageManagerOffStageIDs
+        )
+
+        // 1. Reconcile cached external windows against live CGWindowList & Space membership
         if let cached {
             for oldWin in cached.windows {
+                guard oldWin.pid != selfPID else { continue }
                 guard let app = appByPID[oldWin.pid] else { continue }
                 guard let cg = cgByID[oldWin.id] else { continue }
 
@@ -455,8 +694,9 @@ public final class WindowDiscovery: @unchecked Sendable {
             }
         }
 
-        // 2. Pick up any newly opened standard windows from live CGWindowList
+        // 2. Pick up any newly opened standard external windows from live CGWindowList
         for cg in cgRecordsInOrder {
+            guard cg.pid != selfPID else { continue }
             guard windowByID[cg.wid] == nil else { continue }
             guard !rejectedIDs.contains(cg.wid) else { continue }
             guard let app = appByPID[cg.pid] else { continue }
@@ -499,7 +739,6 @@ public final class WindowDiscovery: @unchecked Sendable {
 
             guard WindowFilter.shouldInclude(
                 candidate,
-                selfPID: selfPID,
                 includeMinimized: includeMinimized,
                 includeAllSpaces: includeAllSpaces
             ) else {
@@ -542,14 +781,21 @@ public final class WindowDiscovery: @unchecked Sendable {
         }
 
         // Determine activeWindowID without any AX IPC:
-        // If MRU head already belongs to the frontmost app, trust MRU (handles same-app multi-window);
-        // otherwise pick the topmost on-screen window of the frontmost app in z-order.
+        // For our own process, use the in-process AppKit key/main window snapshot;
+        // for external apps, trust MRU head if it belongs to the frontmost app, otherwise use z-order.
         let activeID: CGWindowID?
-        if let frontPID, frontPID != selfPID {
-            if let headID = mruHeadWindowID,
-               let headWin = windowByID[headID],
-               headWin.pid == frontPID,
-               !headWin.isMinimized {
+        if let frontPID {
+            if frontPID == selfPID {
+                if let selfActiveID = selfActiveWindowID, windowByID[selfActiveID] != nil {
+                    activeID = selfActiveID
+                } else {
+                    activeID = sortedByZ.first(where: { $0.pid == selfPID && onScreenIDs.contains($0.id) })?.id
+                        ?? sortedByZ.first(where: { $0.pid == selfPID })?.id
+                }
+            } else if let headID = mruHeadWindowID,
+                      let headWin = windowByID[headID],
+                      headWin.pid == frontPID,
+                      !headWin.isMinimized {
                 activeID = headID
             } else {
                 activeID = sortedByZ.first(where: { $0.pid == frontPID && onScreenIDs.contains($0.id) })?.id
@@ -571,6 +817,8 @@ public final class WindowDiscovery: @unchecked Sendable {
 
     private func performFullDiscover(
         apps: [AppSnapshot],
+        selfWindows: [SelfWindowSnapshot],
+        selfActiveWindowID: CGWindowID?,
         screenSizes: [CGSize],
         frontPID: pid_t?,
         includeMinimized: Bool,
@@ -590,13 +838,29 @@ public final class WindowDiscovery: @unchecked Sendable {
         var rejectedWindowIDs = Set<CGWindowID>()
         var stageManagerOffStageIDs = Set<CGWindowID>()
 
-        // 2. Query Accessibility windows for all regular apps in parallel using batched attribute reads
-        if hasAX && !apps.isEmpty {
-            let results = ConcurrentResults(count: apps.count)
-            let selfPID = self.selfPID
+        // 1. Merge authoritative in-process AppKit windows (never perform self-AX IPC)
+        mergeSelfWindows(
+            selfWindows,
+            cgByID: cgByID,
+            onScreenIDs: onScreenIDs,
+            stageManagerStripRects: stageManagerStripRects,
+            screenSizes: screenSizes,
+            hasSpaceAPI: hasSpaceAPI,
+            activeSpaces: activeSpaces,
+            includeMinimized: includeMinimized,
+            includeAllSpaces: includeAllSpaces,
+            windowByID: &windowByID,
+            zOrderByID: &zOrderByID,
+            stageManagerOffStageIDs: &stageManagerOffStageIDs
+        )
 
-            DispatchQueue.concurrentPerform(iterations: apps.count) { idx in
-                let app = apps[idx]
+        // 2. Query Accessibility windows for all external regular apps in parallel using batched attribute reads
+        let externalApps = apps.filter { $0.pid != selfPID }
+        if hasAX && !externalApps.isEmpty {
+            let results = ConcurrentResults(count: externalApps.count)
+
+            DispatchQueue.concurrentPerform(iterations: externalApps.count) { idx in
+                let app = externalApps[idx]
                 results.slots[idx] = Self.queryAXWindows(
                     for: app,
                     cgByID: cgByID,
@@ -604,7 +868,6 @@ public final class WindowDiscovery: @unchecked Sendable {
                     stageManagerStripRects: stageManagerStripRects,
                     hasSpaceAPI: hasSpaceAPI,
                     activeSpaces: activeSpaces,
-                    selfPID: selfPID,
                     includeMinimized: includeMinimized,
                     includeAllSpaces: includeAllSpaces
                 )
@@ -626,10 +889,11 @@ public final class WindowDiscovery: @unchecked Sendable {
             }
         }
 
-        // 3. Merge real off-Space windows from CGWindowList (not returned by AX on current Space).
+        // 3. Merge real off-Space external windows from CGWindowList (not returned by AX on current Space).
         //    Crucially, filter out ordered-out / closed phantom NSWindows that belong to ZERO Spaces.
         if includeAllSpaces {
             for cg in cgRecordsInOrder {
+                guard cg.pid != selfPID else { continue }
                 guard windowByID[cg.wid] == nil else { continue }
                 if seenAXWindowIDs.contains(cg.wid) { continue }
                 if hasAX && onScreenIDs.contains(cg.wid) {
@@ -673,7 +937,6 @@ public final class WindowDiscovery: @unchecked Sendable {
 
                 guard WindowFilter.shouldInclude(
                     candidate,
-                    selfPID: selfPID,
                     includeMinimized: includeMinimized,
                     includeAllSpaces: includeAllSpaces
                 ) else {
@@ -716,7 +979,15 @@ public final class WindowDiscovery: @unchecked Sendable {
         }
 
         let activeID: CGWindowID? = {
-            guard hasAX, let frontPID, frontPID != selfPID else { return nil }
+            guard let frontPID else { return nil }
+            if frontPID == selfPID {
+                if let selfActiveID = selfActiveWindowID, windowByID[selfActiveID] != nil {
+                    return selfActiveID
+                }
+                return sortedByZ.first(where: { $0.pid == selfPID && onScreenIDs.contains($0.id) })?.id
+                    ?? sortedByZ.first(where: { $0.pid == selfPID })?.id
+            }
+            guard hasAX else { return nil }
             return focusedWindowID(for: frontPID)
         }()
 
@@ -737,7 +1008,6 @@ public final class WindowDiscovery: @unchecked Sendable {
         stageManagerStripRects: [CGRect],
         hasSpaceAPI: Bool,
         activeSpaces: Set<UInt64>,
-        selfPID: pid_t,
         includeMinimized: Bool,
         includeAllSpaces: Bool
     ) -> AppAXResult {
@@ -798,7 +1068,6 @@ public final class WindowDiscovery: @unchecked Sendable {
 
             guard WindowFilter.shouldInclude(
                 candidate,
-                selfPID: selfPID,
                 includeMinimized: includeMinimized,
                 includeAllSpaces: includeAllSpaces
             ) else {

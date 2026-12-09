@@ -718,6 +718,10 @@ public final class AppCoordinator {
         if let cached = appIconCache[pid] {
             return cached
         }
+        if pid == ProcessInfo.processInfo.processIdentifier, let selfIcon = NSApp?.applicationIconImage {
+            appIconCache[pid] = selfIcon
+            return selfIcon
+        }
         warmIconsAsync(for: [pid])
         return fallbackAppIcon
     }

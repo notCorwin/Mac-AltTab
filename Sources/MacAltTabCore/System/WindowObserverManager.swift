@@ -28,6 +28,7 @@ public final class WindowObserverManager {
     private var observers: [pid_t: AXObserver] = [:]
     private var pendingAttachPIDs = Set<pid_t>()
     private var workspaceTokens: [NSObjectProtocol] = []
+    private var selfWindowTokens: [NSObjectProtocol] = []
     private var isStarted = false
     private var lastFocusedWindowID: CGWindowID?
 
@@ -117,6 +118,53 @@ public final class WindowObserverManager {
             )
         }
 
+        // Observe in-process standard NSWindow lifecycle via NotificationCenter instead of AXObserver
+        // so we never invoke cross-process AX IPC against our own main thread.
+        let localNC = NotificationCenter.default
+        let focusNotifications: [Notification.Name] = [
+            NSWindow.didBecomeKeyNotification,
+            NSWindow.didBecomeMainNotification,
+            NSWindow.didDeminiaturizeNotification
+        ]
+        for name in focusNotifications {
+            selfWindowTokens.append(
+                localNC.addObserver(forName: name, object: nil, queue: .main) { [weak self] note in
+                    nonisolated(unsafe) let object = note.object
+                    MainActor.assumeIsolated {
+                        guard let win = object as? NSWindow else { return }
+                        self?.handleSelfWindowFocused(win)
+                    }
+                }
+            )
+        }
+
+        selfWindowTokens.append(
+            localNC.addObserver(forName: NSWindow.willCloseNotification, object: nil, queue: .main) { [weak self] note in
+                nonisolated(unsafe) let object = note.object
+                MainActor.assumeIsolated {
+                    guard let win = object as? NSWindow else { return }
+                    self?.handleSelfWindowClosed(win)
+                }
+            }
+        )
+
+        let stateNotifications: [Notification.Name] = [
+            NSWindow.didMiniaturizeNotification,
+            NSWindow.didEnterFullScreenNotification,
+            NSWindow.didExitFullScreenNotification
+        ]
+        for name in stateNotifications {
+            selfWindowTokens.append(
+                localNC.addObserver(forName: name, object: nil, queue: .main) { [weak self] note in
+                    nonisolated(unsafe) let object = note.object
+                    MainActor.assumeIsolated {
+                        guard let win = object as? NSWindow else { return }
+                        self?.handleSelfWindowStateChanged(win)
+                    }
+                }
+            )
+        }
+
         refreshAllObservers()
     }
 
@@ -130,6 +178,12 @@ public final class WindowObserverManager {
             nc.removeObserver(token)
         }
         workspaceTokens.removeAll()
+
+        let localNC = NotificationCenter.default
+        for token in selfWindowTokens {
+            localNC.removeObserver(token)
+        }
+        selfWindowTokens.removeAll()
 
         for pid in Array(observers.keys) {
             detachObserver(for: pid)
@@ -148,17 +202,67 @@ public final class WindowObserverManager {
         }
 
         let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
-        if let frontPID, frontPID != selfPID {
-            resolveFocusedWindowOffMain(for: frontPID, notifyCallbacks: false)
+        if let frontPID {
+            if frontPID == selfPID {
+                if let win = activeSwitchableSelfWindow() {
+                    recordFocusedWindow(CGWindowID(win.windowNumber), notifyCallbacks: false)
+                }
+            } else {
+                resolveFocusedWindowOffMain(for: frontPID, notifyCallbacks: false)
+            }
         }
     }
 
     private func handleAppActivated(pid: pid_t, isRegular: Bool) {
-        guard pid != selfPID, isRegular else { return }
+        if pid == selfPID {
+            if let win = activeSwitchableSelfWindow() {
+                recordFocusedWindow(CGWindowID(win.windowNumber), notifyCallbacks: true)
+            }
+            onWindowsChanged?()
+            return
+        }
+        guard isRegular else { return }
         if observers[pid] == nil, AXIsProcessTrusted() {
             attachObserverAsync(to: pid)
         }
         resolveFocusedWindowOffMain(for: pid, notifyCallbacks: true)
+        onWindowsChanged?()
+    }
+
+    private func activeSwitchableSelfWindow() -> NSWindow? {
+        guard let app = NSApp else { return nil }
+        for candidate in [app.keyWindow, app.mainWindow] {
+            if let win = candidate,
+               WindowDiscovery.isSwitchableSelfWindow(win),
+               win.isVisible,
+               !win.isMiniaturized {
+                return win
+            }
+        }
+        return app.windows.first {
+            WindowDiscovery.isSwitchableSelfWindow($0) && $0.isVisible && !$0.isMiniaturized
+        }
+    }
+
+    private func handleSelfWindowFocused(_ window: NSWindow) {
+        guard isStarted, WindowDiscovery.isSwitchableSelfWindow(window) else { return }
+        let wid = CGWindowID(window.windowNumber)
+        recordFocusedWindow(wid, notifyCallbacks: true)
+        onWindowsChanged?()
+    }
+
+    private func handleSelfWindowClosed(_ window: NSWindow) {
+        guard isStarted, WindowDiscovery.isSwitchableSelfWindow(window) else { return }
+        let wid = CGWindowID(window.windowNumber)
+        mruTracker.remove(windowID: wid)
+        if lastFocusedWindowID == wid {
+            lastFocusedWindowID = nil
+        }
+        onWindowsChanged?()
+    }
+
+    private func handleSelfWindowStateChanged(_ window: NSWindow) {
+        guard isStarted, WindowDiscovery.isSwitchableSelfWindow(window) else { return }
         onWindowsChanged?()
     }
 

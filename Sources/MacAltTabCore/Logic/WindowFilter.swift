@@ -75,12 +75,12 @@ public enum WindowFilter {
 
     public static func shouldInclude(
         _ candidate: Candidate,
-        selfPID: pid_t,
+        excludedWindowIDs: Set<CGWindowID> = [],
         includeMinimized: Bool = true,
         includeAllSpaces: Bool = true
     ) -> Bool {
         guard candidate.windowID != kCGNullWindowID else { return false }
-        guard candidate.pid != selfPID else { return false }
+        guard !excludedWindowIDs.contains(candidate.windowID) else { return false }
         guard candidate.isRegularApp else { return false }
 
         if let bundleID = candidate.ownerBundleID, excludedBundleIdentifiers.contains(bundleID) {
