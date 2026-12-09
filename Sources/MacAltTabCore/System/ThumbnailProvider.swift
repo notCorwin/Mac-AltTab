@@ -59,14 +59,16 @@ public enum ThumbnailQuality {
         let bytesPerRow = width * 4
         var pixels = [UInt8](repeating: 0, count: height * bytesPerRow)
 
-        // Match source RGB color space (e.g. Display P3) to avoid expensive software ICC color conversion
+        // Match source RGB color space (e.g. Display P3) to avoid expensive software ICC color conversion.
+        // Use macOS WindowServer's native little-endian BGRA layout (B=0, G=1, R=2, A=3 in memory)
+        // so CGContext.draw avoids per-pixel CPU channel swizzling.
         let colorSpace: CGColorSpace = {
             if let src = cgImage.colorSpace, src.model == .rgb, src.numberOfComponents == 3 {
                 return src
             }
             return CGColorSpaceCreateDeviceRGB()
         }()
-        let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+        let bitmapInfo = CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
 
         guard let ctx = CGContext(
             data: &pixels,
@@ -92,44 +94,86 @@ public enum ThumbnailQuality {
         let isBlank: Bool = pixels.withUnsafeBufferPointer { buf in
             guard let base = buf.baseAddress else { return true }
 
-            // 2a. Find opaque bounds for shadow/margin trimming (when image is large enough to trim)
+            // 2a. Find opaque bounds for shadow/margin trimming (when image is large enough to trim).
+            // Fast O(W+H) edge probe: if all 4 border edges already contain an opaque pixel,
+            // the tight bounding box is guaranteed [0..<width, 0..<height], skipping the full interior scan.
             if width >= 16 && height >= 16 {
-                var minY = height
-                var maxY = -1
-                var minX = width
-                var maxX = -1
-                var opaquePixelCount = 0
+                var topHit = false
+                var bottomHit = false
+                var leftHit = false
+                var rightHit = false
+                let lastRowOffset = (height - 1) * bytesPerRow
+                let lastColOffset = (width - 1) * 4
 
-                for y in 0..<height {
-                    let rowPtr = base.advanced(by: y * bytesPerRow)
-                    var rowHasOpaque = false
+                for x in 0..<width {
+                    if base[x * 4 + 3] >= alphaThreshold {
+                        topHit = true
+                        break
+                    }
+                }
+                if topHit {
                     for x in 0..<width {
-                        if rowPtr[x * 4 + 3] >= alphaThreshold {
-                            opaquePixelCount += 1
-                            rowHasOpaque = true
-                            if x < minX { minX = x }
-                            if x > maxX { maxX = x }
+                        if base[lastRowOffset + x * 4 + 3] >= alphaThreshold {
+                            bottomHit = true
+                            break
                         }
                     }
-                    if rowHasOpaque {
-                        if y < minY { minY = y }
-                        if y > maxY { maxY = y }
+                }
+                if topHit && bottomHit {
+                    for y in 0..<height {
+                        if base[y * bytesPerRow + 3] >= alphaThreshold {
+                            leftHit = true
+                            break
+                        }
+                    }
+                }
+                if topHit && bottomHit && leftHit {
+                    for y in 0..<height {
+                        if base[y * bytesPerRow + lastColOffset + 3] >= alphaThreshold {
+                            rightHit = true
+                            break
+                        }
                     }
                 }
 
-                if minX <= maxX && minY <= maxY {
-                    let cw = maxX - minX + 1
-                    let ch = maxY - minY + 1
-                    if cw >= 16 && ch >= 16 && !(minX == 0 && minY == 0 && cw == width && ch == height) {
-                        let widthRatio = Double(cw) / Double(width)
-                        let heightRatio = Double(ch) / Double(height)
-                        let opaqueFillRatio = Double(opaquePixelCount) / Double(cw * ch)
-                        // Guard against transparent-background windows (e.g. Ghostty background-opacity = 0)
-                        if widthRatio >= 0.45 && heightRatio >= 0.45 && opaqueFillRatio >= 0.60 {
-                            cropX = minX
-                            cropY = minY
-                            cropW = cw
-                            cropH = ch
+                if !(topHit && bottomHit && leftHit && rightHit) {
+                    var minY = height
+                    var maxY = -1
+                    var minX = width
+                    var maxX = -1
+                    var opaquePixelCount = 0
+
+                    for y in 0..<height {
+                        let rowPtr = base.advanced(by: y * bytesPerRow)
+                        var rowHasOpaque = false
+                        for x in 0..<width {
+                            if rowPtr[x * 4 + 3] >= alphaThreshold {
+                                opaquePixelCount += 1
+                                rowHasOpaque = true
+                                if x < minX { minX = x }
+                                if x > maxX { maxX = x }
+                            }
+                        }
+                        if rowHasOpaque {
+                            if y < minY { minY = y }
+                            if y > maxY { maxY = y }
+                        }
+                    }
+
+                    if minX <= maxX && minY <= maxY {
+                        let cw = maxX - minX + 1
+                        let ch = maxY - minY + 1
+                        if cw >= 16 && ch >= 16 && !(minX == 0 && minY == 0 && cw == width && ch == height) {
+                            let widthRatio = Double(cw) / Double(width)
+                            let heightRatio = Double(ch) / Double(height)
+                            let opaqueFillRatio = Double(opaquePixelCount) / Double(cw * ch)
+                            // Guard against transparent-background windows (e.g. Ghostty background-opacity = 0)
+                            if widthRatio >= 0.45 && heightRatio >= 0.45 && opaqueFillRatio >= 0.60 {
+                                cropX = minX
+                                cropY = minY
+                                cropW = cw
+                                cropH = ch
+                            }
                         }
                     }
                 }
@@ -185,12 +229,13 @@ public enum ThumbnailQuality {
                     }
 
                     if a >= 96 {
-                        let pr = Int(rowBase[offset])
+                        // BGRA little-endian memory layout: B=0, G=1, R=2, A=3
+                        let pb = Int(rowBase[offset])
                         let pg = Int(rowBase[offset + 1])
-                        let pb = Int(rowBase[offset + 2])
-                        let r = min(255, (pr * 255 + (a >> 1)) / a)
-                        let g = min(255, (pg * 255 + (a >> 1)) / a)
-                        let b = min(255, (pb * 255 + (a >> 1)) / a)
+                        let pr = Int(rowBase[offset + 2])
+                        let r = (a == 255) ? pr : min(255, (pr * 255 + (a >> 1)) / a)
+                        let g = (a == 255) ? pg : min(255, (pg * 255 + (a >> 1)) / a)
+                        let b = (a == 255) ? pb : min(255, (pb * 255 + (a >> 1)) / a)
 
                         if a >= 200 {
                             if refStrongR < 0 {
@@ -760,8 +805,9 @@ public final class ThumbnailProvider {
         stageManagerOffStageIDs: Set<CGWindowID>? = nil,
         activeFreshnessMs: Double = 250,
         backgroundFreshnessMs: Double = 1500,
-        targetWidth: Int = 640,
-        targetHeight: Int = 400,
+        targetWidth: Int = 480,
+        targetHeight: Int = 300,
+        visibleLimit: Int? = nil,
         onBatchUpdate: @escaping @MainActor ([CGWindowID: NSImage]) -> Void,
         onComplete: (@MainActor (ThumbnailRefreshStats) -> Void)? = nil
     ) -> Task<Void, Never> {
@@ -786,9 +832,11 @@ public final class ThumbnailProvider {
         }
 
         let now = DispatchTime.now().uptimeNanoseconds
-        var urgentIDs: [CGWindowID] = []
-        urgentIDs.reserveCapacity(windowIDs.count)
-        for wid in windowIDs {
+        let visibleCutoff = visibleLimit.map { max(1, $0) } ?? windowIDs.count
+        var visibleUrgentIDs: [CGWindowID] = []
+        var overflowUrgentIDs: [CGWindowID] = []
+        visibleUrgentIDs.reserveCapacity(min(windowIDs.count, visibleCutoff))
+        for (idx, wid) in windowIDs.enumerated() {
             if shouldSkipStageManagerCapture(wid) {
                 continue
             }
@@ -796,19 +844,32 @@ public final class ThumbnailProvider {
                 continue
             }
             let hasCache = cache[wid] != nil
+            let needsCapture: Bool
             if !hasCache {
-                urgentIDs.append(wid)
+                needsCapture = true
             } else if wid == activeWindowID {
-                if !isFresh(wid, maxAgeMs: activeFreshnessMs) {
-                    urgentIDs.append(wid)
-                }
+                needsCapture = !isFresh(wid, maxAgeMs: activeFreshnessMs)
             } else if onScreenWindowIDs.contains(wid) && !unavailableWindowIDs.contains(wid) {
-                if !isFresh(wid, maxAgeMs: backgroundFreshnessMs) {
-                    urgentIDs.append(wid)
+                needsCapture = !isFresh(wid, maxAgeMs: backgroundFreshnessMs)
+            } else {
+                needsCapture = false
+            }
+            if needsCapture {
+                if idx < visibleCutoff {
+                    visibleUrgentIDs.append(wid)
+                } else {
+                    overflowUrgentIDs.append(wid)
                 }
             }
         }
 
+        // Prioritize the active window first within the visible batch
+        if let activeWindowID, let activeIdx = visibleUrgentIDs.firstIndex(of: activeWindowID), activeIdx > 0 {
+            visibleUrgentIDs.remove(at: activeIdx)
+            visibleUrgentIDs.insert(activeWindowID, at: 0)
+        }
+
+        let urgentIDs = visibleUrgentIDs + overflowUrgentIDs
         let alreadyFreshCount = windowIDs.count - urgentIDs.count
         if urgentIDs.isEmpty {
             onComplete?(ThumbnailRefreshStats(
@@ -821,21 +882,48 @@ public final class ThumbnailProvider {
             return Task {}
         }
 
-        return Task { [weak self] in
-            guard let self else { return }
+        // Start the first hardware capture wave IMMEDIATELY on a detached worker thread before
+        // returning to the caller (so CGSHWCaptureWindowList reaches WindowServer ~0.01ms after
+        // the hotkey instead of waiting ~5ms for MainActor + panel.show CA commit).
+        if PrivateAPIs.supportsHardwareCapture {
+            let initialBatch = visibleUrgentIDs.isEmpty ? overflowUrgentIDs : visibleUrgentIDs
+            let remainingBatch = visibleUrgentIDs.isEmpty ? [] : overflowUrgentIDs
+            let initialCaptureTask = Self.launchHardwareCaptureTask(
+                windowIDs: initialBatch,
+                windowSizes: windowSizes,
+                targetWidth: targetWidth,
+                targetHeight: targetHeight
+            )
 
-            if PrivateAPIs.supportsHardwareCapture {
-                let hwUpdates = await self.captureHardwareBatch(
-                    windowIDs: urgentIDs,
-                    windowSizes: windowSizes,
-                    targetWidth: targetWidth,
-                    targetHeight: targetHeight,
-                    onBatchUpdate: onBatchUpdate
-                )
+            return Task { [weak self] in
+                guard let self else {
+                    initialCaptureTask.cancel()
+                    return
+                }
 
+                let initialOutcome = await withTaskCancellationHandler {
+                    await initialCaptureTask.value
+                } onCancel: {
+                    initialCaptureTask.cancel()
+                }
                 guard !Task.isCancelled else { return }
 
-                let hwCapturedIDs = Set(hwUpdates.keys)
+                var hwCapturedIDs = Set<CGWindowID>()
+                let initialUpdates = self.commitHardwareCaptureOutcome(initialOutcome, onBatchUpdate: onBatchUpdate)
+                hwCapturedIDs.formUnion(initialUpdates.keys)
+
+                if !remainingBatch.isEmpty {
+                    let overflowUpdates = await self.captureHardwareBatch(
+                        windowIDs: remainingBatch,
+                        windowSizes: windowSizes,
+                        targetWidth: targetWidth,
+                        targetHeight: targetHeight,
+                        onBatchUpdate: onBatchUpdate
+                    )
+                    guard !Task.isCancelled else { return }
+                    hwCapturedIDs.formUnion(overflowUpdates.keys)
+                }
+
                 let hwCount = hwCapturedIDs.count
                 // When SkyLight full-size capture is active, never fall back to ScreenCaptureKit:
                 // SCK returns skewed Stage Manager thumbnails and triggers persistent replayd privacy indicators.
@@ -882,22 +970,25 @@ public final class ThumbnailProvider {
                     sckFallbackCount: sckCount,
                     usedHardwareCapture: true
                 ))
-            } else {
-                let sckCount = await self.captureSCKBatch(
-                    windowIDs: urgentIDs,
-                    targetWidth: targetWidth,
-                    targetHeight: targetHeight,
-                    onBatchUpdate: onBatchUpdate
-                )
-                guard !Task.isCancelled else { return }
-                onComplete?(ThumbnailRefreshStats(
-                    totalWindows: windowIDs.count,
-                    alreadyFreshCount: alreadyFreshCount,
-                    hwCapturedCount: 0,
-                    sckFallbackCount: sckCount,
-                    usedHardwareCapture: false
-                ))
             }
+        }
+
+        return Task { [weak self] in
+            guard let self else { return }
+            let sckCount = await self.captureSCKBatch(
+                windowIDs: urgentIDs,
+                targetWidth: targetWidth,
+                targetHeight: targetHeight,
+                onBatchUpdate: onBatchUpdate
+            )
+            guard !Task.isCancelled else { return }
+            onComplete?(ThumbnailRefreshStats(
+                totalWindows: windowIDs.count,
+                alreadyFreshCount: alreadyFreshCount,
+                hwCapturedCount: 0,
+                sckFallbackCount: sckCount,
+                usedHardwareCapture: false
+            ))
         }
     }
 
@@ -926,82 +1017,146 @@ public final class ThumbnailProvider {
 
     // MARK: - Capture Backends
 
-    /// Direct WindowServer capture + parallel single-pass pixel processing.
-    /// Automatically records off-stage windows (e.g., Stage Manager sidebar strips) so subsequent
-    /// Cmd+Tab presses never waste WindowServer IPC trying to recapture them while off-stage.
-    private func captureHardwareBatch(
+    private struct HardwareCaptureBatchOutcome: Sendable {
+        let processedCGs: [CGWindowID: CGImage]
+        let stageManagerOffStage: Set<CGWindowID>
+        let unavailable: Set<CGWindowID>
+        let blank: Set<CGWindowID>
+    }
+
+    /// Immediately spawns detached WindowServer capture + native-BGRA processing workers
+    /// without waiting for a MainActor hop.
+    private nonisolated static func launchHardwareCaptureTask(
         windowIDs: [CGWindowID],
         windowSizes: [CGWindowID: CGSize],
         targetWidth: Int,
-        targetHeight: Int,
-        onBatchUpdate: (@MainActor ([CGWindowID: NSImage]) -> Void)?
-    ) async -> [CGWindowID: NSImage] {
-        guard !windowIDs.isEmpty, PrivateAPIs.supportsHardwareCapture else { return [:] }
-
+        targetHeight: Int
+    ) -> Task<HardwareCaptureBatchOutcome, Never> {
         let requests: [(id: CGWindowID, expectedSize: CGSize?)] = windowIDs.map { wid in
             (id: wid, expectedSize: windowSizes[wid])
         }
 
-        let (processedCGs, detectedStageManagerOffStage, detectedUnavailable, detectedBlank): ([CGWindowID: CGImage], Set<CGWindowID>, Set<CGWindowID>, Set<CGWindowID>) = await Task.detached(priority: .userInitiated) {
-            if Task.isCancelled { return ([:], [], [], []) }
-            let (rawMap, stageManagerOffStage, unavailable) = PrivateAPIs.captureWindowsFast(windows: requests)
-            if rawMap.isEmpty || Task.isCancelled {
-                return ([:], stageManagerOffStage, unavailable, [])
+        enum WindowOutcome: Sendable {
+            case processed(CGWindowID, CGImage)
+            case blank(CGWindowID)
+            case stageManagerOffStage(CGWindowID)
+            case unavailable(CGWindowID)
+            case cancelled
+        }
+
+        return Task.detached(priority: .userInitiated) {
+            if Task.isCancelled || requests.isEmpty {
+                return HardwareCaptureBatchOutcome(processedCGs: [:], stageManagerOffStage: [], unavailable: [], blank: [])
             }
 
-            let pairs = Array(rawMap)
-            if pairs.count == 1 {
-                let (wid, raw) = pairs[0]
-                if let img = ThumbnailQuality.processThumbnail(raw, maxWidth: targetWidth, maxHeight: targetHeight) {
-                    return ([wid: img], stageManagerOffStage, unavailable, [])
+            @Sendable func captureAndProcess(_ entry: (id: CGWindowID, expectedSize: CGSize?)) -> WindowOutcome {
+                if Task.isCancelled { return .cancelled }
+                switch PrivateAPIs.captureWindowFast(windowID: entry.id, expectedSize: entry.expectedSize) {
+                case .captured(let raw):
+                    if Task.isCancelled { return .cancelled }
+                    if let processed = ThumbnailQuality.processThumbnail(
+                        raw,
+                        maxWidth: targetWidth,
+                        maxHeight: targetHeight
+                    ) {
+                        return .processed(entry.id, processed)
+                    }
+                    return .blank(entry.id)
+                case .stageManagerOffStage:
+                    return .stageManagerOffStage(entry.id)
+                case .unavailable:
+                    return .unavailable(entry.id)
                 }
-                return ([:], stageManagerOffStage, unavailable, [wid])
             }
 
-            final class ProcessedSlots: @unchecked Sendable {
-                var results: [(CGWindowID, CGImage?)]
-                init(count: Int) { self.results = Array(repeating: (0, nil), count: count) }
-            }
-            let box = ProcessedSlots(count: pairs.count)
-            DispatchQueue.concurrentPerform(iterations: pairs.count) { idx in
-                let (wid, raw) = pairs[idx]
-                let processed = ThumbnailQuality.processThumbnail(raw, maxWidth: targetWidth, maxHeight: targetHeight)
-                box.results[idx] = (wid, processed)
+            if requests.count == 1 {
+                switch captureAndProcess(requests[0]) {
+                case .processed(let wid, let img):
+                    return HardwareCaptureBatchOutcome(processedCGs: [wid: img], stageManagerOffStage: [], unavailable: [], blank: [])
+                case .blank(let wid):
+                    return HardwareCaptureBatchOutcome(processedCGs: [:], stageManagerOffStage: [], unavailable: [], blank: [wid])
+                case .stageManagerOffStage(let wid):
+                    return HardwareCaptureBatchOutcome(processedCGs: [:], stageManagerOffStage: [wid], unavailable: [], blank: [])
+                case .unavailable(let wid):
+                    return HardwareCaptureBatchOutcome(processedCGs: [:], stageManagerOffStage: [], unavailable: [wid], blank: [])
+                case .cancelled:
+                    return HardwareCaptureBatchOutcome(processedCGs: [:], stageManagerOffStage: [], unavailable: [], blank: [])
+                }
             }
 
+            // Cap concurrent WindowServer capture workers at 3 to minimize Mach IPC / WindowServer
+            // lock contention while still overlapping CPU downscaling with GPU readback.
+            let maxWorkers = min(3, requests.count)
             var out: [CGWindowID: CGImage] = [:]
-            out.reserveCapacity(pairs.count)
+            out.reserveCapacity(requests.count)
+            var stageManagerOffStage = Set<CGWindowID>()
+            var unavailable = Set<CGWindowID>()
             var blank = Set<CGWindowID>()
-            for (wid, img) in box.results {
-                if let img {
-                    out[wid] = img
-                } else {
-                    blank.insert(wid)
+
+            await withTaskGroup(of: WindowOutcome.self) { group in
+                var nextIndex = 0
+
+                func enqueueNext() {
+                    guard nextIndex < requests.count, !Task.isCancelled else { return }
+                    let entry = requests[nextIndex]
+                    nextIndex += 1
+                    group.addTask(priority: .userInitiated) {
+                        captureAndProcess(entry)
+                    }
+                }
+
+                for _ in 0..<maxWorkers {
+                    enqueueNext()
+                }
+
+                for await outcome in group {
+                    enqueueNext()
+                    switch outcome {
+                    case .processed(let wid, let img):
+                        out[wid] = img
+                    case .blank(let wid):
+                        blank.insert(wid)
+                    case .stageManagerOffStage(let wid):
+                        stageManagerOffStage.insert(wid)
+                    case .unavailable(let wid):
+                        unavailable.insert(wid)
+                    case .cancelled:
+                        break
+                    }
                 }
             }
-            return (out, stageManagerOffStage, unavailable, blank)
-        }.value
 
-        guard !Task.isCancelled else { return [:] }
+            return HardwareCaptureBatchOutcome(
+                processedCGs: out,
+                stageManagerOffStage: stageManagerOffStage,
+                unavailable: unavailable,
+                blank: blank
+            )
+        }
+    }
 
+    private func commitHardwareCaptureOutcome(
+        _ outcome: HardwareCaptureBatchOutcome,
+        onBatchUpdate: (@MainActor ([CGWindowID: NSImage]) -> Void)?
+    ) -> [CGWindowID: NSImage] {
         let now = DispatchTime.now().uptimeNanoseconds
-        for wid in detectedStageManagerOffStage {
+        for wid in outcome.stageManagerOffStage {
             detectedStageManagerOffStageIDs.insert(wid)
         }
-        for wid in detectedUnavailable {
+        for wid in outcome.unavailable {
             unavailableWindowIDs.insert(wid)
         }
         // Apply 5s cooldown for windows whose live WindowServer surface is a blank placeholder
         // so we never trigger redundant SCK retries on every Cmd+Tab.
-        for wid in detectedBlank {
+        for wid in outcome.blank {
             blankCooldownUntilNs[wid] = now + 5_000_000_000
         }
 
-        guard !processedCGs.isEmpty else { return [:] }
+        guard !outcome.processedCGs.isEmpty else { return [:] }
 
         var nsImages: [CGWindowID: NSImage] = [:]
-        nsImages.reserveCapacity(processedCGs.count)
-        for (wid, cgImg) in processedCGs {
+        nsImages.reserveCapacity(outcome.processedCGs.count)
+        for (wid, cgImg) in outcome.processedCGs {
             detectedStageManagerOffStageIDs.remove(wid)
             unavailableWindowIDs.remove(wid)
             blankCooldownUntilNs.removeValue(forKey: wid)
@@ -1011,6 +1166,32 @@ public final class ThumbnailProvider {
         }
         onBatchUpdate?(nsImages)
         return nsImages
+    }
+
+    /// Direct WindowServer capture pipelined directly into native-BGRA pixel processing.
+    /// Uses bounded concurrency to avoid WindowServer lock contention while overlapping CPU downscaling
+    /// with subsequent window captures, and records off-stage/unavailable windows automatically.
+    private func captureHardwareBatch(
+        windowIDs: [CGWindowID],
+        windowSizes: [CGWindowID: CGSize],
+        targetWidth: Int,
+        targetHeight: Int,
+        onBatchUpdate: (@MainActor ([CGWindowID: NSImage]) -> Void)?
+    ) async -> [CGWindowID: NSImage] {
+        guard !windowIDs.isEmpty, PrivateAPIs.supportsHardwareCapture else { return [:] }
+        let task = Self.launchHardwareCaptureTask(
+            windowIDs: windowIDs,
+            windowSizes: windowSizes,
+            targetWidth: targetWidth,
+            targetHeight: targetHeight
+        )
+        let outcome = await withTaskCancellationHandler {
+            await task.value
+        } onCancel: {
+            task.cancel()
+        }
+        guard !Task.isCancelled else { return [:] }
+        return commitHardwareCaptureOutcome(outcome, onBatchUpdate: onBatchUpdate)
     }
 
     /// ScreenCaptureKit parallel fallback with in-task pixel processing (off the consumer loop).

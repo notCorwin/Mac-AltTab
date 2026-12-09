@@ -409,6 +409,77 @@ public final class AppCoordinator {
             screenTarget: preferences.screenTarget,
             cardSize: preferences.cardSize
         )
+        let targetThumbSize = preferences.cardSize.thumbnailPixelSize
+        let visibleLimit = columns * SwitcherLayout.maxVisibleRows
+
+        // Start live WindowServer thumbnail capture BEFORE laying out & showing the panel
+        // so GPU readback overlaps with SwiftUI view updates and panel presentation.
+        thumbnailTask?.cancel()
+        supplementalThumbnailTask?.cancel()
+        supplementalThumbnailTask = nil
+        activeSessionDiscoveryTask?.cancel()
+        activeSessionDiscoveryTask = nil
+
+        @MainActor final class SessionHookState {
+            var sessionID: UInt64 = 0
+            var syncCompletedStats: ThumbnailRefreshStats?
+        }
+        let hookState = SessionHookState()
+
+        let includeMinimized = preferences.includeMinimized
+        let includeAllSpaces = preferences.includeAllSpaces
+        let startDeferredAXDiscovery: @MainActor (UInt64) -> Void = { [weak self] sid in
+            guard let self, self.session.isActive else { return }
+            self.activeSessionDiscoveryTask?.cancel()
+            self.activeSessionDiscoveryTask = Task { [weak self] in
+                guard let self else { return }
+                let refreshed = await self.discovery.discoverAsync(
+                    includeMinimized: includeMinimized,
+                    includeAllSpaces: includeAllSpaces
+                )
+                guard !Task.isCancelled else { return }
+                self.reconcileActiveSession(with: refreshed)
+                self.latencyProfiler.markAXComplete(sessionID: sid)
+            }
+        }
+
+        if preferences.showThumbnails {
+            let idsToCapture = ordered.map(\.id)
+            let onScreenIDs = fast.onScreenWindowIDs
+            let activeID = fast.activeWindowID ?? ordered.first?.id
+            let windowSizes = Dictionary(uniqueKeysWithValues: ordered.map { ($0.id, $0.frame.size) })
+            thumbnailTask = thumbnailProvider.refreshThumbnailsBatch(
+                for: idsToCapture,
+                onScreenWindowIDs: onScreenIDs,
+                activeWindowID: activeID,
+                windowSizes: windowSizes,
+                stageManagerOffStageIDs: fast.stageManagerOffStageWindowIDs,
+                activeFreshnessMs: 600,
+                backgroundFreshnessMs: 1800,
+                targetWidth: targetThumbSize.width,
+                targetHeight: targetThumbSize.height,
+                visibleLimit: visibleLimit,
+                onBatchUpdate: { [weak self] updates in
+                    self?.viewModel.updateThumbnails(updates)
+                },
+                onComplete: { [weak self] stats in
+                    if hookState.sessionID == 0 {
+                        hookState.syncCompletedStats = stats
+                    } else {
+                        self?.latencyProfiler.markThumbnailsComplete(sessionID: hookState.sessionID, stats: stats)
+                        startDeferredAXDiscovery(hookState.sessionID)
+                    }
+                }
+            )
+        } else {
+            hookState.syncCompletedStats = ThumbnailRefreshStats(
+                totalWindows: ordered.count,
+                alreadyFreshCount: ordered.count,
+                hwCapturedCount: 0,
+                sckFallbackCount: 0,
+                usedHardwareCapture: false
+            )
+        }
 
         viewModel.applySession(
             items: items,
@@ -429,58 +500,13 @@ public final class AppCoordinator {
             afterShowNs: afterShowNs,
             windowCount: ordered.count
         )
+        hookState.sessionID = sessionID
 
-        // Refresh live thumbnails via fast WindowServer capture (or instant fresh cache hit)
-        thumbnailTask?.cancel()
-        supplementalThumbnailTask?.cancel()
-        supplementalThumbnailTask = nil
-        if preferences.showThumbnails {
-            let idsToCapture = ordered.map(\.id)
-            let onScreenIDs = fast.onScreenWindowIDs
-            let activeID = fast.activeWindowID ?? ordered.first?.id
-            let windowSizes = Dictionary(uniqueKeysWithValues: ordered.map { ($0.id, $0.frame.size) })
-            thumbnailTask = thumbnailProvider.refreshThumbnailsBatch(
-                for: idsToCapture,
-                onScreenWindowIDs: onScreenIDs,
-                activeWindowID: activeID,
-                windowSizes: windowSizes,
-                stageManagerOffStageIDs: fast.stageManagerOffStageWindowIDs,
-                activeFreshnessMs: 600,
-                backgroundFreshnessMs: 1800,
-                onBatchUpdate: { [weak self] updates in
-                    self?.viewModel.updateThumbnails(updates)
-                },
-                onComplete: { [weak self] stats in
-                    self?.latencyProfiler.markThumbnailsComplete(sessionID: sessionID, stats: stats)
-                }
-            )
-        } else {
-            latencyProfiler.markThumbnailsComplete(
-                sessionID: sessionID,
-                stats: ThumbnailRefreshStats(
-                    totalWindows: ordered.count,
-                    alreadyFreshCount: ordered.count,
-                    hwCapturedCount: 0,
-                    sckFallbackCount: 0,
-                    usedHardwareCapture: false
-                )
-            )
-        }
-
-        // Run full parallel batched AX discovery off the main thread to refresh titles,
-        // newly minimized/off-space windows, and AXUIElement handles without blocking HUD appearance.
-        activeSessionDiscoveryTask?.cancel()
-        let includeMinimized = preferences.includeMinimized
-        let includeAllSpaces = preferences.includeAllSpaces
-        activeSessionDiscoveryTask = Task { [weak self] in
-            guard let self else { return }
-            let refreshed = await self.discovery.discoverAsync(
-                includeMinimized: includeMinimized,
-                includeAllSpaces: includeAllSpaces
-            )
-            guard !Task.isCancelled else { return }
-            self.reconcileActiveSession(with: refreshed)
-            self.latencyProfiler.markAXComplete(sessionID: sessionID)
+        // If thumbnails were already fresh (or disabled), mark completion now and start AX backfill immediately.
+        // Otherwise AX discovery starts as soon as thumbnails complete so AX IPC never contends with WindowServer capture.
+        if let stats = hookState.syncCompletedStats {
+            latencyProfiler.markThumbnailsComplete(sessionID: sessionID, stats: stats)
+            startDeferredAXDiscovery(sessionID)
         }
     }
 
@@ -554,6 +580,7 @@ public final class AppCoordinator {
             let newlyAddedIDs = ordered.map(\.id).filter { !existingIDs.contains($0) }
             if !newlyAddedIDs.isEmpty {
                 let windowSizes = Dictionary(uniqueKeysWithValues: ordered.map { ($0.id, $0.frame.size) })
+                let targetThumbSize = preferences.cardSize.thumbnailPixelSize
                 supplementalThumbnailTask?.cancel()
                 supplementalThumbnailTask = thumbnailProvider.refreshThumbnailsBatch(
                     for: newlyAddedIDs,
@@ -563,6 +590,8 @@ public final class AppCoordinator {
                     stageManagerOffStageIDs: refreshed.stageManagerOffStageWindowIDs,
                     activeFreshnessMs: 250,
                     backgroundFreshnessMs: 1500,
+                    targetWidth: targetThumbSize.width,
+                    targetHeight: targetThumbSize.height,
                     onBatchUpdate: { [weak self] updates in
                         self?.viewModel.updateThumbnails(updates)
                     }

@@ -134,9 +134,22 @@ public enum PrivateAPIs {
 
     /// SkyLight `CGSWindowCaptureOptions` bitmask for flat, full-size, un-skewed window captures:
     /// - `1 << 11` (`ignoreGlobalClipShape`): ignores external clip shapes/occlusion masks
-    /// - `1 << 8`  (`bestResolution`): native backing-store resolution
+    /// - `1 << 9`  (`nominalResolution`): 1x logical resolution (~4x fewer pixels than bestResolution while
+    ///   remaining 2-3x larger than 2x Retina switcher thumbnail cards)
     /// - `1 << 19` (`fullSize`): bypasses macOS Stage Manager 3D perspective skew and sidebar shrinking
-    public static let skyLightFullSizeCaptureOptions: UInt32 = (1 << 11) | (1 << 8) | (1 << 19)
+    public static let skyLightFullSizeCaptureOptions: UInt32 = (1 << 11) | (1 << 9) | (1 << 19)
+
+    /// High-resolution fallback options used only for very small windows (< 520x340 pt)
+    /// so small utility windows stay crisp on 2x Retina displays.
+    public static let skyLightBestResolutionFullSizeCaptureOptions: UInt32 = (1 << 11) | (1 << 8) | (1 << 19)
+
+    /// Selects optimal SkyLight capture options for the given logical window size.
+    public static func skyLightCaptureOptions(for expectedSize: CGSize?) -> UInt32 {
+        if let expectedSize, expectedSize.width < 520 && expectedSize.height < 340 {
+            return skyLightBestResolutionFullSizeCaptureOptions
+        }
+        return skyLightFullSizeCaptureOptions
+    }
 
     /// Returns whether SkyLight Space inspection APIs are available on this macOS version.
     public static var supportsSpaceInspection: Bool {
@@ -181,7 +194,8 @@ public enum PrivateAPIs {
         // and capture minimized / other-Space windows directly without ScreenCaptureKit.
         if let mainCID = _cgsMainConnectionID, let captureFn = _cgsHWCaptureWindowList {
             var wid = windowID
-            if let arr = captureFn(mainCID(), &wid, 1, skyLightFullSizeCaptureOptions)?.takeRetainedValue(),
+            let captureOpts = skyLightCaptureOptions(for: expectedSize)
+            if let arr = captureFn(mainCID(), &wid, 1, captureOpts)?.takeRetainedValue(),
                CFArrayGetCount(arr) > 0,
                let ptr = CFArrayGetValueAtIndex(arr, 0) {
                 let img = Unmanaged<CGImage>.fromOpaque(ptr).takeUnretainedValue()

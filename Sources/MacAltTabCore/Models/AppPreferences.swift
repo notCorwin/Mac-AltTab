@@ -68,6 +68,16 @@ public enum CardSizePreset: String, CaseIterable, Identifiable, Sendable {
         case .large: return 166
         }
     }
+
+    /// 2x Retina pixel dimensions for captured thumbnails matching each card preset
+    /// with slight headroom for aspect-fill cropping.
+    public var thumbnailPixelSize: (width: Int, height: Int) {
+        switch self {
+        case .compact: return (400, 250)
+        case .regular: return (480, 300)
+        case .large: return (560, 350)
+        }
+    }
 }
 
 /// Persistent user configuration backed by UserDefaults.

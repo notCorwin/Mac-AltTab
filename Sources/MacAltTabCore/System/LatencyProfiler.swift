@@ -195,13 +195,13 @@ public enum LatencyBenchmark {
         let viewModel = SwitcherViewModel()
         let panelController = SwitcherPanelController(viewModel: viewModel)
 
-        // Pre-warm UI (matches AppCoordinator.start())
+        // Warm up UI (matches AppCoordinator.start())
         let tWarmUI0 = nowNs()
         panelController.warmUp()
         let tWarmUI1 = nowNs()
         log(String(format: "Startup panelController.warmUp(): %.2fms", ms(tWarmUI0, tWarmUI1)))
 
-        // Initial discovery & icon cache warm-up (matches AppCoordinator.start())
+        // Initial discovery & icon cache warm-up (matches AppCoordinator.start(), ZERO capture on startup)
         let tDisc0 = nowNs()
         let snapshot = await discovery.discoverAsync(includeMinimized: true, includeAllSpaces: true)
         let tDisc1 = nowNs()
@@ -218,27 +218,113 @@ public enum LatencyBenchmark {
         let fallbackIcon = NSWorkspace.shared.icon(for: .application)
 
         let allIDs = snapshot.windows.map(\.id)
-        let onScreenIDs = snapshot.onScreenWindowIDs.intersection(Set(allIDs))
         let windowSizes = Dictionary(uniqueKeysWithValues: snapshot.windows.map { ($0.id, $0.frame.size) })
         let activeID = snapshot.activeWindowID ?? allIDs.first
+        let targetThumbSize = CardSizePreset.regular.thumbnailPixelSize
 
-        // Warm up thumbnails (matches AppCoordinator.start())
-        if hasSC && !allIDs.isEmpty {
-            let tW0 = nowNs()
-            let t = thumbnailProvider.refreshThumbnailsBatch(
-                for: allIDs,
-                onScreenWindowIDs: Set(allIDs),
-                activeWindowID: activeID,
+        // Helper executing the exact production AppCoordinator.beginSession() sequence + CA render commit.
+        func runSession(
+            preReconciled: DiscoveredWindows?,
+            activeFreshnessMs: Double,
+            backgroundFreshnessMs: Double
+        ) async -> (dispatch: Double, reconcile: Double, show: Double, syncFirstPaint: Double, thumbsData: Double, renderCommit: Double, stats: ThumbnailRefreshStats?) {
+            let tOrigin = nowNs()
+            await withCheckedContinuation { cont in
+                DispatchQueue.main.async { cont.resume() }
+            }
+            let tAfterDispatch = nowNs()
+
+            let fast: DiscoveredWindows
+            if let preReconciled {
+                fast = preReconciled
+            } else {
+                fast = discovery.fastReconcile(
+                    cached: snapshot,
+                    includeMinimized: true,
+                    includeAllSpaces: true,
+                    mruHeadWindowID: mru.snapshot.first
+                )
+            }
+            let ordered = mru.sort(windows: fast.windows, minimizedAtEnd: true, activeWindowID: fast.activeWindowID)
+            let tAfterReconcile = nowNs()
+
+            let items: [SwitcherWindowItem] = ordered.map { win in
+                SwitcherWindowItem(
+                    info: win,
+                    appIcon: iconCache[win.pid] ?? fallbackIcon,
+                    thumbnail: thumbnailProvider.cachedThumbnail(for: win.id)
+                )
+            }
+            let cols = panelController.computeColumns(itemCount: items.count, screenTarget: .mouseScreen, cardSize: .regular)
+            let visibleLimit = cols * SwitcherLayout.maxVisibleRows
+
+            var thumbsDataNs: UInt64 = 0
+            var lastStats: ThumbnailRefreshStats?
+            let task = thumbnailProvider.refreshThumbnailsBatch(
+                for: ordered.map(\.id),
+                onScreenWindowIDs: fast.onScreenWindowIDs,
+                activeWindowID: fast.activeWindowID ?? ordered.first?.id,
                 windowSizes: windowSizes,
-                stageManagerOffStageIDs: snapshot.stageManagerOffStageWindowIDs,
-                activeFreshnessMs: 0,
-                backgroundFreshnessMs: 0,
-                onBatchUpdate: { _ in }
+                stageManagerOffStageIDs: fast.stageManagerOffStageWindowIDs,
+                activeFreshnessMs: activeFreshnessMs,
+                backgroundFreshnessMs: backgroundFreshnessMs,
+                targetWidth: targetThumbSize.width,
+                targetHeight: targetThumbSize.height,
+                visibleLimit: visibleLimit,
+                onBatchUpdate: { updates in
+                    viewModel.updateThumbnails(updates)
+                },
+                onComplete: { stats in
+                    thumbsDataNs = nowNs()
+                    lastStats = stats
+                }
             )
-            await t.value
-            let tW1 = nowNs()
-            let cachedCount = allIDs.filter { thumbnailProvider.cachedThumbnail(for: $0) != nil }.count
-            log(String(format: "Startup thumbnail warmUp (%d/%d cached): %.2fms", cachedCount, allIDs.count, ms(tW0, tW1)))
+
+            viewModel.applySession(
+                items: items,
+                selectedIndex: min(1, max(0, items.count - 1)),
+                columns: cols,
+                cardSize: .regular,
+                showThumbnails: true,
+                triggerSymbol: "⌘"
+            )
+            panelController.show(on: .mouseScreen)
+            let tAfterShow = nowNs()
+
+            await task.value
+            if thumbsDataNs == 0 {
+                thumbsDataNs = nowNs()
+            }
+            // Wait for SwiftUI/AppKit layout + CoreAnimation commit of the final thumbnail batch
+            CATransaction.flush()
+            let tRenderDone = nowNs()
+            panelController.hide()
+            CATransaction.flush()
+
+            return (
+                dispatch: ms(tOrigin, tAfterDispatch),
+                reconcile: ms(tAfterDispatch, tAfterReconcile),
+                show: ms(tAfterReconcile, tAfterShow),
+                syncFirstPaint: ms(tOrigin, tAfterShow),
+                thumbsData: ms(tOrigin, max(thumbsDataNs, tAfterShow)),
+                renderCommit: ms(tOrigin, tRenderDone),
+                stats: lastStats
+            )
+        }
+
+        // Cold start: very first Cmd+Tab with empty thumbnail cache (matches real launch behavior)
+        if hasSC && !allIDs.isEmpty {
+            let cold = await runSession(
+                preReconciled: snapshot,
+                activeFreshnessMs: 600,
+                backgroundFreshnessMs: 1800
+            )
+            log(String(
+                format: "COLD START (first Cmd+Tab, %d wins): dispatch=%.2fms reconcile=%.2fms show=%.2fms firstPaint=%.2fms thumbsData=%.2fms renderDone=%.2fms (fresh=%d hw=%d)",
+                allIDs.count, cold.dispatch, cold.reconcile, cold.show, cold.syncFirstPaint,
+                cold.thumbsData, cold.renderCommit,
+                cold.stats?.alreadyFreshCount ?? 0, cold.stats?.hwCapturedCount ?? 0
+            ))
 
             if let targetID = activeID {
                 var fastSingle: [Double] = []
@@ -248,7 +334,11 @@ public enum LatencyBenchmark {
                     let res = PrivateAPIs.captureWindowFast(windowID: targetID, expectedSize: windowSizes[targetID])
                     let mid = nowNs()
                     if case .captured(let cg) = res {
-                        _ = ThumbnailQuality.processThumbnail(cg, maxWidth: 560, maxHeight: 350)
+                        _ = ThumbnailQuality.processThumbnail(
+                            cg,
+                            maxWidth: targetThumbSize.width,
+                            maxHeight: targetThumbSize.height
+                        )
                     }
                     let e = nowNs()
                     fastSingle.append(ms(s, mid))
@@ -273,127 +363,50 @@ public enum LatencyBenchmark {
         }
         log("Isolated fastReconcile (15 runs): \(summarize(isolatedFast))")
 
-        // Scenario 1: Realistic Cmd pressed 50ms before Tab (modifier pre-reconcile + pre-capture)
-        // Scenario 2: Simultaneous 0ms Cmd+Tab after idle background freshness keeper (within 600ms freshness window)
-        // Scenario 3: Forced live active-window WindowServer recapture on every Cmd+Tab (0ms lead, freshnessMs=0)
-        for mode in ["realistic_cmd_down_50ms", "simultaneous_0ms_with_bg_keeper", "forced_live_active_recapture"] {
+        // Real production scenarios (no background capture, real panelController.show + CA render commit):
+        // 1. idle_over_1800ms_full_recapture: user idle >1.8s, all on-screen windows recaptured
+        // 2. missed_prereconcile_full_recapture: sync fastReconcile + full recapture
+        // 3. short_interval_active_only: 600ms-1.8s repeat, only active window recaptured (hw=1)
+        // 4. rapid_under_600ms_all_cached: <600ms repeat, 100% cache hit (hw=0)
+        let scenarios: [(name: String, preReconcile: Bool, activeFresh: Double, bgFresh: Double)] = [
+            ("idle_over_1800ms_full_recapture", true, 0, 0),
+            ("missed_prereconcile_full_recapture", false, 0, 0),
+            ("short_interval_active_only", true, 0, 60_000),
+            ("rapid_under_600ms_all_cached", true, 60_000, 60_000)
+        ]
+
+        for scenario in scenarios {
             var dispatchTimes: [Double] = []
             var reconcileTimes: [Double] = []
-            var uiTimes: [Double] = []
+            var showTimes: [Double] = []
             var syncTimes: [Double] = []
-            var totalThumbTimes: [Double] = []
+            var thumbsDataTimes: [Double] = []
+            var renderDoneTimes: [Double] = []
             var lastStats: ThumbnailRefreshStats?
 
-            // Pick the real active on-stage window (same window that captureWindowFast succeeded on)
-            let activeNonBlankID = activeID ?? snapshot.windows.first(where: {
-                onScreenIDs.contains($0.id) && thumbnailProvider.cachedThumbnail(for: $0.id) != nil
-            })?.id
-
-            for _ in 0..<20 {
-                var preReconciled: DiscoveredWindows?
-                if mode == "realistic_cmd_down_50ms" {
-                    let preIDs = allIDs.filter { onScreenIDs.contains($0) }
-                    thumbnailProvider.preCaptureOnModifierDown(
-                        windowIDs: preIDs,
-                        windowSizes: windowSizes,
-                        stageManagerOffStageIDs: snapshot.stageManagerOffStageWindowIDs,
-                        minIntervalMs: 0,
-                        freshnessMs: 0
-                    )
-                    preReconciled = await discovery.fastReconcileAsync(
-                        cached: snapshot,
-                        includeMinimized: true,
-                        includeAllSpaces: true,
-                        mruHeadWindowID: mru.snapshot.first
-                    )
-                    try? await Task.sleep(for: .milliseconds(50))
-                } else if mode == "simultaneous_0ms_with_bg_keeper" {
-                    // Simulate background keeper having run recently
-                    preReconciled = snapshot
-                    try? await Task.sleep(for: .milliseconds(10))
-                } else {
-                    try? await Task.sleep(for: .milliseconds(30))
-                }
-
-                let tOrigin = nowNs()
-                await withCheckedContinuation { cont in
-                    DispatchQueue.main.async { cont.resume() }
-                }
-                let tAfterDispatch = nowNs()
-
-                let fast: DiscoveredWindows
-                if let preReconciled {
-                    fast = preReconciled
-                } else {
-                    fast = discovery.fastReconcile(
-                        cached: snapshot,
-                        includeMinimized: true,
-                        includeAllSpaces: true,
-                        mruHeadWindowID: mru.snapshot.first
-                    )
-                }
-                let ordered = mru.sort(windows: fast.windows, minimizedAtEnd: true, activeWindowID: fast.activeWindowID)
-                let tAfterReconcile = nowNs()
-
-                let items: [SwitcherWindowItem] = ordered.map { win in
-                    SwitcherWindowItem(
-                        info: win,
-                        appIcon: iconCache[win.pid] ?? fallbackIcon,
-                        thumbnail: thumbnailProvider.cachedThumbnail(for: win.id)
-                    )
-                }
-                let cols = panelController.computeColumns(itemCount: items.count, screenTarget: .mouseScreen, cardSize: .regular)
-                viewModel.applySession(
-                    items: items,
-                    selectedIndex: min(1, max(0, items.count - 1)),
-                    columns: cols,
-                    cardSize: .regular,
-                    showThumbnails: true,
-                    triggerSymbol: "⌘"
+            for _ in 0..<15 {
+                try? await Task.sleep(for: .milliseconds(25))
+                let res = await runSession(
+                    preReconciled: scenario.preReconcile ? snapshot : nil,
+                    activeFreshnessMs: scenario.activeFresh,
+                    backgroundFreshnessMs: scenario.bgFresh
                 )
-                CATransaction.flush()
-                let tAfterUI = nowNs()
-
-                let activeFresh: Double = (mode == "forced_live_active_recapture") ? 0.0 : 600.0
-                let bgFresh: Double = (mode == "forced_live_active_recapture") ? 60_000.0 : 1800.0
-                let targetActive = (mode == "forced_live_active_recapture") ? activeNonBlankID : (fast.activeWindowID ?? ordered.first?.id)
-                var refreshDoneNs: UInt64 = tAfterUI
-                let task = thumbnailProvider.refreshThumbnailsBatch(
-                    for: ordered.map(\.id),
-                    onScreenWindowIDs: fast.onScreenWindowIDs,
-                    activeWindowID: targetActive,
-                    windowSizes: windowSizes,
-                    stageManagerOffStageIDs: fast.stageManagerOffStageWindowIDs,
-                    activeFreshnessMs: activeFresh,
-                    backgroundFreshnessMs: bgFresh,
-                    onBatchUpdate: { updates in
-                        viewModel.updateThumbnails(updates)
-                        CATransaction.flush()
-                    },
-                    onComplete: { stats in
-                        refreshDoneNs = nowNs()
-                        lastStats = stats
-                    }
-                )
-                await task.value
-                if refreshDoneNs == tAfterUI {
-                    refreshDoneNs = nowNs()
-                }
-
-                dispatchTimes.append(ms(tOrigin, tAfterDispatch))
-                reconcileTimes.append(ms(tAfterDispatch, tAfterReconcile))
-                uiTimes.append(ms(tAfterReconcile, tAfterUI))
-                syncTimes.append(ms(tOrigin, tAfterUI))
-                totalThumbTimes.append(ms(tOrigin, refreshDoneNs))
+                dispatchTimes.append(res.dispatch)
+                reconcileTimes.append(res.reconcile)
+                showTimes.append(res.show)
+                syncTimes.append(res.syncFirstPaint)
+                thumbsDataTimes.append(res.thumbsData)
+                renderDoneTimes.append(res.renderCommit)
+                lastStats = res.stats
             }
 
-            let peak = totalThumbTimes.max() ?? 0
-            log("\n--- Scenario: \(mode) (20 runs, \(allIDs.count) windows) ---")
+            log("\n--- Scenario: \(scenario.name) (15 runs, \(allIDs.count) windows) ---")
             log("  dispatch:                 \(summarize(dispatchTimes))")
             log("  reconcile + sort:         \(summarize(reconcileTimes))")
-            log("  ViewModel + flush:        \(summarize(uiTimes))")
+            log("  panelController.show:     \(summarize(showTimes))")
             log("  Total sync first-paint:   \(summarize(syncTimes))")
-            log("  TOTAL to ALL thumbs done: \(summarize(totalThumbTimes))  [\(peak < 16.0 ? "PASS < 16ms" : "EXCEEDS 16ms")]")
+            log("  thumbsData (=log metric): \(summarize(thumbsDataTimes))")
+            log("  TOTAL to RENDER DONE:     \(summarize(renderDoneTimes))")
             if let st = lastStats {
                 log("  last stats: total=\(st.totalWindows) fresh=\(st.alreadyFreshCount) hw=\(st.hwCapturedCount) sck=\(st.sckFallbackCount)")
             }

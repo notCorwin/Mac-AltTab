@@ -257,6 +257,19 @@ struct ThumbnailQualityTests {
             #expect(processedGhostty.width == 560)
             #expect(processedGhostty.height == 350)
         }
+        // 4. Full-bleed opaque window (fast edge-probe path) -> preserved at scaled size, not rejected
+        let fullBleedOpaque = makeTestImage(width: 1200, height: 750) { ctx in
+            ctx.setFillColor(CGColor(red: 0.12, green: 0.14, blue: 0.18, alpha: 1.0))
+            ctx.fill(CGRect(x: 0, y: 0, width: 1200, height: 750))
+            ctx.setFillColor(CGColor(red: 0.85, green: 0.25, blue: 0.35, alpha: 1.0))
+            ctx.fill(CGRect(x: 40, y: 650, width: 500, height: 48))
+        }
+        let processedFullBleed = ThumbnailQuality.processThumbnail(fullBleedOpaque, maxWidth: 480, maxHeight: 300)
+        #expect(processedFullBleed != nil)
+        if let processedFullBleed {
+            #expect(processedFullBleed.width == 480)
+            #expect(processedFullBleed.height == 300)
+        }
     }
 
     @Test("Detects Stage Manager sidebar strip bounds without false positives on active windows")
@@ -301,12 +314,22 @@ struct ThumbnailQualityTests {
         ))
     }
 
-    @Test("SkyLight full-size capture options include ignoreGlobalClipShape, bestResolution, and fullSize (Stage Manager flat)")
+    @Test("SkyLight full-size capture options use nominalResolution by default and bestResolution only for small windows")
     func skyLightFullSizeCaptureOptionsIncludeStageManagerFix() {
         let opts = PrivateAPIs.skyLightFullSizeCaptureOptions
         #expect((opts & (1 << 11)) != 0) // ignoreGlobalClipShape
-        #expect((opts & (1 << 8)) != 0)  // bestResolution
+        #expect((opts & (1 << 9)) != 0)  // nominalResolution (4x fewer pixels than bestResolution)
         #expect((opts & (1 << 19)) != 0) // fullSize (bypasses Stage Manager 3D skew)
+
+        // Normal desktop window stays on nominalResolution
+        let normalOpts = PrivateAPIs.skyLightCaptureOptions(for: CGSize(width: 1440, height: 900))
+        #expect(normalOpts == opts)
+
+        // Very small utility window promotes to bestResolution for crisp Retina rendering
+        let smallOpts = PrivateAPIs.skyLightCaptureOptions(for: CGSize(width: 360, height: 240))
+        #expect((smallOpts & (1 << 11)) != 0)
+        #expect((smallOpts & (1 << 8)) != 0)  // bestResolution
+        #expect((smallOpts & (1 << 19)) != 0)
     }
 
     @Test("ThumbnailProvider allows Stage Manager capture with SkyLight fullSize and skips without it")

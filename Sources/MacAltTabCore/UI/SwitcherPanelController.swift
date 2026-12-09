@@ -71,25 +71,14 @@ public final class SwitcherPanelController {
         )
     }
 
-    /// Eagerly constructs the SwiftUI WindowCardView + VisualEffectBackground view graph offscreen
-    /// at startup so the very first Cmd+Tab never pays the ~40-60ms cold SwiftUI layout penalty.
+    /// Eagerly constructs the multi-card SwiftUI WindowCardView + VisualEffectBackground view graph
+    /// and materializes the NSPanel WindowServer backing store offscreen at startup so the very first
+    /// Cmd+Tab never pays the ~30-90ms cold SwiftUI + WindowServer backdrop initialization penalty.
     public func warmUp() {
         guard !isWarmedUp, !panel.isVisible else { return }
         isWarmedUp = true
 
         let dummyIcon = NSWorkspace.shared.icon(for: .application)
-        let dummyInfo = WindowInfo(
-            id: 1,
-            pid: 0,
-            appName: "Warmup",
-            bundleIdentifier: nil,
-            title: "Warmup",
-            frame: CGRect(x: 0, y: 0, width: 640, height: 400),
-            isMinimized: false,
-            isHidden: false,
-            isOnActiveSpace: true,
-            isFullscreen: false
-        )
         let dummyThumb: NSImage? = {
             guard let ctx = CGContext(
                 data: nil,
@@ -98,34 +87,65 @@ public final class SwitcherPanelController {
                 bitsPerComponent: 8,
                 bytesPerRow: 16 * 4,
                 space: CGColorSpaceCreateDeviceRGB(),
-                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+                bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
             ), let cg = ctx.makeImage() else { return nil }
             return NSImage(cgImage: cg, size: NSSize(width: 16, height: 10))
         }()
+
+        // Warm a realistic 2x3 multi-card grid with full footer hints so LazyVStack, HStack,
+        // WindowCardView (selected + unselected), and shortcut badges are all initialized.
+        let dummyItems: [SwitcherWindowItem] = (1...6).map { idx in
+            let info = WindowInfo(
+                id: CGWindowID(idx),
+                pid: 0,
+                appName: "Warmup",
+                bundleIdentifier: nil,
+                title: "Warmup \(idx)",
+                frame: CGRect(x: 0, y: 0, width: 640, height: 400),
+                isMinimized: false,
+                isHidden: false,
+                isOnActiveSpace: true,
+                isFullscreen: false
+            )
+            return SwitcherWindowItem(info: info, appIcon: dummyIcon, thumbnail: dummyThumb)
+        }
 
         let savedItems = viewModel.items
         let savedCols = viewModel.columns
         let savedSelected = viewModel.selectedIndex
 
+        let visible = (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame ?? CGRect(x: 0, y: 0, width: 1440, height: 900)
+        let warmSize = SwitcherLayout.panelSize(
+            itemCount: dummyItems.count,
+            columns: 3,
+            cardSize: viewModel.cardSize,
+            showThumbnails: true,
+            visibleFrame: visible
+        )
+        let warmFrame = SwitcherLayout.centeredFrame(size: warmSize, in: visible)
+
         panel.alphaValue = 0
+        panel.ignoresMouseEvents = true
         viewModel.applySession(
-            items: [SwitcherWindowItem(info: dummyInfo, appIcon: dummyIcon, thumbnail: dummyThumb)],
-            selectedIndex: 0,
-            columns: 1,
+            items: dummyItems,
+            selectedIndex: 1,
+            columns: 3,
             cardSize: viewModel.cardSize,
             showThumbnails: true,
             triggerSymbol: viewModel.triggerSymbol
         )
-        let warmFrame = NSRect(x: -10000, y: -10000, width: 320, height: 240)
         panel.setFrame(warmFrame, display: false)
         hostingView.frame = NSRect(origin: .zero, size: warmFrame.size)
         hostingView.layoutSubtreeIfNeeded()
         hostingView.displayIfNeeded()
+        panel.orderFrontRegardless()
         CATransaction.flush()
+        panel.orderOut(nil)
 
         viewModel.items = savedItems
         viewModel.columns = savedCols
         viewModel.selectedIndex = savedSelected
+        panel.ignoresMouseEvents = false
         panel.alphaValue = 1
     }
 
