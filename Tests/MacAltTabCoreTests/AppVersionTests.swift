@@ -15,7 +15,7 @@ struct AppVersionTests {
         let fileVersion = try String(contentsOf: versionFile, encoding: .utf8)
             .trimmingCharacters(in: .whitespacesAndNewlines)
 
-        #expect(fileVersion == "1.0.0")
+        #expect(fileVersion == "1.1.0")
         #expect(AppVersion.fallback == fileVersion)
         #expect(AppVersion.display == "v\(AppVersion.current)")
     }

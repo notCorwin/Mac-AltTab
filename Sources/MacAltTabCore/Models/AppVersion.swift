@@ -3,7 +3,7 @@ import Foundation
 /// Single entry point for reading the application's semantic version.
 public enum AppVersion {
     /// Default version used when running outside an `.app` bundle (e.g. `swift run` or tests).
-    public static let fallback = "1.0.0"
+    public static let fallback = "1.1.0"
 
     /// Semantic version string (e.g. `"1.0.0"`), preferring `CFBundleShortVersionString` from `Bundle.main`.
     public static var current: String {

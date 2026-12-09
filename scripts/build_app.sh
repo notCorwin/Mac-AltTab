@@ -9,7 +9,7 @@ VERSION_FILE="$ROOT_DIR/VERSION"
 if [[ -f "$VERSION_FILE" ]]; then
     VERSION="$(tr -d '[:space:]' < "$VERSION_FILE")"
 else
-    VERSION="1.0.0"
+    VERSION="1.1.0"
 fi
 if [[ -z "$VERSION" ]]; then
     echo "Error: VERSION file is empty" >&2
