@@ -23,7 +23,6 @@ public final class AppCoordinator {
     public let viewModel: SwitcherViewModel
     public let panelController: SwitcherPanelController
     public let preferencesWindow: PreferencesWindowController
-    public let statusBarController: StatusBarController
     public let latencyProfiler: LatencyProfiler
 
     private static let activeThumbnailFreshnessMs: Double = 600
@@ -62,7 +61,6 @@ public final class AppCoordinator {
         self.viewModel = SwitcherViewModel()
         self.panelController = SwitcherPanelController(viewModel: viewModel)
         self.preferencesWindow = PreferencesWindowController(preferences: preferences, permissions: permissions)
-        self.statusBarController = StatusBarController(permissions: permissions)
         self.latencyProfiler = LatencyProfiler()
 
         wireCallbacks()
@@ -234,23 +232,6 @@ public final class AppCoordinator {
             self?.cancelSession()
         }
 
-        statusBarController.onOpenPreferences = { [weak self] in
-            self?.preferencesWindow.show()
-        }
-
-        statusBarController.onShowSwitcherPreview = { [weak self] in
-            self?.openManualSwitcher()
-        }
-
-        statusBarController.onRelaunch = { [weak self] in
-            self?.relaunch()
-        }
-
-        statusBarController.onQuit = { [weak self] in
-            self?.stop()
-            NSApp.terminate(nil)
-        }
-
         preferencesWindow.onRelaunch = { [weak self] in
             self?.relaunch()
         }
@@ -326,15 +307,6 @@ public final class AppCoordinator {
         case .quitSelectedApp:
             quitSelectedApp()
         }
-    }
-
-    private func openManualSwitcher() {
-        if session.isActive {
-            cancelSession()
-            return
-        }
-        interceptor.isSwitcherActive = true
-        beginSession(direction: .forward, eventTimestampNs: DispatchTime.now().uptimeNanoseconds)
     }
 
     /// Speculative metadata-only pre-reconcile when the user presses Command (or Option) ~30-150ms before Tab.

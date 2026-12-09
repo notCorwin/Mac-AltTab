@@ -32,7 +32,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
 
-        // Run as a quiet menu bar utility (no Dock icon)
+        // Run silently in the background (no Dock or menu bar icon)
         NSApp.setActivationPolicy(.accessory)
 
         let coordinator = AppCoordinator()

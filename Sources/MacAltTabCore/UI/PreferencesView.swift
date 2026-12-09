@@ -69,7 +69,7 @@ public final class PreferencesWindowController: NSObject, NSWindowDelegate {
     }
 
     public func windowWillClose(_ notification: Notification) {
-        // Restore quiet menu-bar-only mode once the Settings window is closed.
+        // Restore quiet background-only mode once the Settings window is closed.
         if NSApp.activationPolicy() != .accessory {
             NSApp.setActivationPolicy(.accessory)
         }
@@ -237,7 +237,7 @@ public struct PreferencesView: View {
         } header: {
             Text("系统集成")
         } footer: {
-            Text("Mac AltTab 常驻于顶部菜单栏（若使用 Ice / Bartender 等菜单栏管理工具，可在隐藏区找到图标并拖拽到常驻区）。")
+            Text("Mac AltTab 在后台静默运行，不在顶部菜单栏或程序坞常驻。如需调整设置、重启或退出，再次打开应用即可呼出本窗口。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }
