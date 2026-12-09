@@ -38,9 +38,9 @@ usage() {
 ${DISPLAY_NAME} installer
 
 Usage:
-  ./install.sh [options]
-  curl -fsSL https://raw.githubusercontent.com/${REPO_OWNER}/${REPO_NAME}/main/install.sh | bash
-  curl -fsSL https://raw.githubusercontent.com/${REPO_OWNER}/${REPO_NAME}/main/install.sh | bash -s -- [options]
+  ./scripts/install.sh [options]
+  curl -fsSL https://raw.githubusercontent.com/${REPO_OWNER}/${REPO_NAME}/main/scripts/install.sh | bash
+  curl -fsSL https://raw.githubusercontent.com/${REPO_OWNER}/${REPO_NAME}/main/scripts/install.sh | bash -s -- [options]
 
 Options:
   --release, --from-release   Download and install from GitHub Releases
@@ -140,12 +140,14 @@ detect_local_repo() {
     if [[ -z "$script_path" || ! -f "$script_path" ]]; then
         return 1
     fi
-    local script_dir
+    local script_dir candidate
     script_dir="$(cd "$(dirname "$script_path")" && pwd)"
-    if [[ -f "${script_dir}/Package.swift" && -f "${script_dir}/scripts/build_app.sh" ]]; then
-        printf '%s\n' "$script_dir"
-        return 0
-    fi
+    for candidate in "$(cd "${script_dir}/.." && pwd)" "$script_dir"; do
+        if [[ -f "${candidate}/Package.swift" && -f "${candidate}/scripts/build_app.sh" ]]; then
+            printf '%s\n' "$candidate"
+            return 0
+        fi
+    done
     return 1
 }
 
