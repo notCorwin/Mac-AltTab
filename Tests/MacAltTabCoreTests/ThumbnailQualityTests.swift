@@ -1,3 +1,4 @@
+import AppKit
 import CoreGraphics
 import Testing
 @testable import MacAltTabCore
@@ -353,5 +354,103 @@ struct ThumbnailQualityTests {
         provider.markWindowActive(offStageID)
         #expect(!provider.isStageManagerOffStage(offStageID))
         #expect(!provider.shouldSkipStageManagerCapture(offStageID, supportsFullSizeCapture: false))
+    }
+
+    @Test("Plan A two-wave capture prioritizes active and uncached visible cards while deferring stale or dirty background cards")
+    @MainActor
+    func planATwoWaveCapturePolicy() {
+        let provider = ThumbnailProvider()
+        let dummyImage = NSImage(size: NSSize(width: 100, height: 60))
+        let windows: [CGWindowID] = [101, 102, 103, 104, 105, 106]
+        let onScreen = Set(windows)
+        let baseNs: UInt64 = 100_000_000_000 // 100s monotonic baseline
+
+        // 1. Cold start (empty cache, visibleLimit = 4):
+        // Active + uncached visible cards go to Wave 1 (active first); uncached overflow goes to Wave 2.
+        let coldPlan = provider.planCaptureWaves(
+            for: windows,
+            onScreenWindowIDs: onScreen,
+            activeWindowID: 103,
+            activeFreshnessMs: 600,
+            backgroundFreshnessMs: 60_000,
+            visibleLimit: 4,
+            nowNs: baseNs
+        )
+        #expect(coldPlan.priorityIDs == [103, 101, 102, 104])
+        #expect(coldPlan.deferredIDs == [105, 106])
+
+        // Populate cache for all windows at baseNs
+        for wid in windows {
+            provider.store(dummyImage, for: wid, capturedAtNs: baseNs)
+        }
+
+        // 2. Rapid repeat (<600ms): zero captures
+        let rapidPlan = provider.planCaptureWaves(
+            for: windows,
+            onScreenWindowIDs: onScreen,
+            activeWindowID: 101,
+            activeFreshnessMs: 600,
+            backgroundFreshnessMs: 60_000,
+            visibleLimit: 4,
+            nowNs: baseNs + 300_000_000
+        )
+        #expect(rapidPlan.priorityIDs.isEmpty)
+        #expect(rapidPlan.deferredIDs.isEmpty)
+
+        // 3. Normal daily switch (10s elapsed, <60s background freshness): ONLY active window recaptured
+        let dailyPlan = provider.planCaptureWaves(
+            for: windows,
+            onScreenWindowIDs: onScreen,
+            activeWindowID: 101,
+            activeFreshnessMs: 600,
+            backgroundFreshnessMs: 60_000,
+            visibleLimit: 4,
+            nowNs: baseNs + 10_000_000_000
+        )
+        #expect(dailyPlan.priorityIDs == [101])
+        #expect(dailyPlan.deferredIDs.isEmpty)
+
+        // 4. Mouse-switched dirty window (user focused 103 via mouse then switched to 101, 10s elapsed):
+        // Active 101 goes to Wave 1; dirty background 103 goes to Wave 2; untouched windows stay cached.
+        provider.markWindowActive(103)
+        let dirtyPlan = provider.planCaptureWaves(
+            for: windows,
+            onScreenWindowIDs: onScreen,
+            activeWindowID: 101,
+            activeFreshnessMs: 600,
+            backgroundFreshnessMs: 60_000,
+            visibleLimit: 4,
+            nowNs: baseNs + 10_000_000_000
+        )
+        #expect(dirtyPlan.priorityIDs == [101])
+        #expect(dirtyPlan.deferredIDs == [103])
+
+        // 5. Long idle (>60s elapsed): Active window alone in Wave 1 (fast ~15-38ms delivery);
+        // dirty visible window first, then stale visible background windows, then overflow in Wave 2.
+        let longIdlePlan = provider.planCaptureWaves(
+            for: windows,
+            onScreenWindowIDs: onScreen,
+            activeWindowID: 101,
+            activeFreshnessMs: 600,
+            backgroundFreshnessMs: 60_000,
+            visibleLimit: 4,
+            nowNs: baseNs + 75_000_000_000
+        )
+        #expect(longIdlePlan.priorityIDs == [101])
+        #expect(longIdlePlan.deferredIDs == [103, 102, 104, 105, 106])
+
+        // Storing a fresh capture for 103 clears its dirty flag
+        provider.store(dummyImage, for: 103, capturedAtNs: baseNs + 10_000_000_000)
+        let postStorePlan = provider.planCaptureWaves(
+            for: windows,
+            onScreenWindowIDs: onScreen,
+            activeWindowID: 101,
+            activeFreshnessMs: 600,
+            backgroundFreshnessMs: 60_000,
+            visibleLimit: 4,
+            nowNs: baseNs + 12_000_000_000
+        )
+        #expect(postStorePlan.priorityIDs == [101])
+        #expect(postStorePlan.deferredIDs.isEmpty)
     }
 }

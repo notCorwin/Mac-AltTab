@@ -26,6 +26,9 @@ public final class AppCoordinator {
     public let statusBarController: StatusBarController
     public let latencyProfiler: LatencyProfiler
 
+    private static let activeThumbnailFreshnessMs: Double = 600
+    private static let backgroundThumbnailFreshnessMs: Double = 60_000
+
     private var session = SwitcherSession()
     private var cachedSnapshot: DiscoveredWindows?
     private var preReconciledSnapshot: DiscoveredWindows?
@@ -422,6 +425,7 @@ public final class AppCoordinator {
 
         @MainActor final class SessionHookState {
             var sessionID: UInt64 = 0
+            var syncPrimaryCompletedStats: ThumbnailRefreshStats?
             var syncCompletedStats: ThumbnailRefreshStats?
         }
         let hookState = SessionHookState()
@@ -454,13 +458,20 @@ public final class AppCoordinator {
                 activeWindowID: activeID,
                 windowSizes: windowSizes,
                 stageManagerOffStageIDs: fast.stageManagerOffStageWindowIDs,
-                activeFreshnessMs: 600,
-                backgroundFreshnessMs: 1800,
+                activeFreshnessMs: Self.activeThumbnailFreshnessMs,
+                backgroundFreshnessMs: Self.backgroundThumbnailFreshnessMs,
                 targetWidth: targetThumbSize.width,
                 targetHeight: targetThumbSize.height,
                 visibleLimit: visibleLimit,
                 onBatchUpdate: { [weak self] updates in
                     self?.viewModel.updateThumbnails(updates)
+                },
+                onPrimaryComplete: { [weak self] stats in
+                    if hookState.sessionID == 0 {
+                        hookState.syncPrimaryCompletedStats = stats
+                    } else {
+                        self?.latencyProfiler.markPrimaryThumbnailsComplete(sessionID: hookState.sessionID, stats: stats)
+                    }
                 },
                 onComplete: { [weak self] stats in
                     if hookState.sessionID == 0 {
@@ -472,13 +483,15 @@ public final class AppCoordinator {
                 }
             )
         } else {
-            hookState.syncCompletedStats = ThumbnailRefreshStats(
+            let disabledStats = ThumbnailRefreshStats(
                 totalWindows: ordered.count,
                 alreadyFreshCount: ordered.count,
                 hwCapturedCount: 0,
                 sckFallbackCount: 0,
                 usedHardwareCapture: false
             )
+            hookState.syncPrimaryCompletedStats = disabledStats
+            hookState.syncCompletedStats = disabledStats
         }
 
         viewModel.applySession(
@@ -504,6 +517,9 @@ public final class AppCoordinator {
 
         // If thumbnails were already fresh (or disabled), mark completion now and start AX backfill immediately.
         // Otherwise AX discovery starts as soon as thumbnails complete so AX IPC never contends with WindowServer capture.
+        if let primaryStats = hookState.syncPrimaryCompletedStats {
+            latencyProfiler.markPrimaryThumbnailsComplete(sessionID: sessionID, stats: primaryStats)
+        }
         if let stats = hookState.syncCompletedStats {
             latencyProfiler.markThumbnailsComplete(sessionID: sessionID, stats: stats)
             startDeferredAXDiscovery(sessionID)
@@ -588,8 +604,8 @@ public final class AppCoordinator {
                     activeWindowID: nil,
                     windowSizes: windowSizes,
                     stageManagerOffStageIDs: refreshed.stageManagerOffStageWindowIDs,
-                    activeFreshnessMs: 250,
-                    backgroundFreshnessMs: 1500,
+                    activeFreshnessMs: Self.activeThumbnailFreshnessMs,
+                    backgroundFreshnessMs: Self.backgroundThumbnailFreshnessMs,
                     targetWidth: targetThumbSize.width,
                     targetHeight: targetThumbSize.height,
                     onBatchUpdate: { [weak self] updates in

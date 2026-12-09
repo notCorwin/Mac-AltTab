@@ -13,6 +13,7 @@ public struct SessionLatencyRecord: Sendable {
     public let reconcileMs: Double
     public let panelShowMs: Double
     public let firstPaintSyncMs: Double
+    public var primaryThumbsCompleteMs: Double?
     public var thumbsCompleteMs: Double?
     public var axCompleteMs: Double?
     public var alreadyFreshCount: Int = 0
@@ -21,12 +22,13 @@ public struct SessionLatencyRecord: Sendable {
     public var usedHardwareCapture: Bool = false
 
     public var summaryLine: String {
+        let primaryStr = primaryThumbsCompleteMs.map { String(format: "%.2f", $0) } ?? "-"
         let thumbsStr = thumbsCompleteMs.map { String(format: "%.2f", $0) } ?? "-"
         let axStr = axCompleteMs.map { String(format: "%.2f", $0) } ?? "-"
         return String(
-            format: "session=#%llu wins=%d dispatch=%.2fms reconcile=%.2fms show=%.2fms firstPaint=%.2fms thumbsDone=%@ms axDone=%@ms (fresh=%d hw=%d sck=%d)",
+            format: "session=#%llu wins=%d dispatch=%.2fms reconcile=%.2fms show=%.2fms firstPaint=%.2fms primaryDone=%@ms thumbsDone=%@ms axDone=%@ms (fresh=%d hw=%d sck=%d)",
             sessionID, windowCount, dispatchMs, reconcileMs, panelShowMs, firstPaintSyncMs,
-            thumbsStr, axStr, alreadyFreshCount, hwCapturedCount, sckFallbackCount
+            primaryStr, thumbsStr, axStr, alreadyFreshCount, hwCapturedCount, sckFallbackCount
         )
     }
 }
@@ -74,10 +76,27 @@ public final class LatencyProfiler {
         return sid
     }
 
+    public func markPrimaryThumbnailsComplete(sessionID: UInt64, stats: ThumbnailRefreshStats) {
+        guard sessionID == activeSessionID, var record = activeRecord else { return }
+        let now = DispatchTime.now().uptimeNanoseconds
+        record.primaryThumbsCompleteMs = Self.elapsedMs(from: activeOriginNs, to: now)
+        if record.thumbsCompleteMs == nil {
+            record.alreadyFreshCount = stats.alreadyFreshCount
+            record.hwCapturedCount = stats.hwCapturedCount
+            record.sckFallbackCount = stats.sckFallbackCount
+            record.usedHardwareCapture = stats.usedHardwareCapture
+        }
+        activeRecord = record
+    }
+
     public func markThumbnailsComplete(sessionID: UInt64, stats: ThumbnailRefreshStats) {
         guard sessionID == activeSessionID, var record = activeRecord else { return }
         let now = DispatchTime.now().uptimeNanoseconds
-        record.thumbsCompleteMs = Self.elapsedMs(from: activeOriginNs, to: now)
+        let elapsed = Self.elapsedMs(from: activeOriginNs, to: now)
+        if record.primaryThumbsCompleteMs == nil {
+            record.primaryThumbsCompleteMs = elapsed
+        }
+        record.thumbsCompleteMs = elapsed
         record.alreadyFreshCount = stats.alreadyFreshCount
         record.hwCapturedCount = stats.hwCapturedCount
         record.sckFallbackCount = stats.sckFallbackCount
@@ -227,7 +246,7 @@ public enum LatencyBenchmark {
             preReconciled: DiscoveredWindows?,
             activeFreshnessMs: Double,
             backgroundFreshnessMs: Double
-        ) async -> (dispatch: Double, reconcile: Double, show: Double, syncFirstPaint: Double, thumbsData: Double, renderCommit: Double, stats: ThumbnailRefreshStats?) {
+        ) async -> (dispatch: Double, reconcile: Double, show: Double, syncFirstPaint: Double, primaryRender: Double, thumbsData: Double, renderCommit: Double, stats: ThumbnailRefreshStats?) {
             let tOrigin = nowNs()
             await withCheckedContinuation { cont in
                 DispatchQueue.main.async { cont.resume() }
@@ -258,8 +277,13 @@ public enum LatencyBenchmark {
             let cols = panelController.computeColumns(itemCount: items.count, screenTarget: .mouseScreen, cardSize: .regular)
             let visibleLimit = cols * SwitcherLayout.maxVisibleRows
 
-            var thumbsDataNs: UInt64 = 0
-            var lastStats: ThumbnailRefreshStats?
+            @MainActor final class RunState {
+                var panelShown = false
+                var primaryRenderNs: UInt64 = 0
+                var thumbsDataNs: UInt64 = 0
+                var lastStats: ThumbnailRefreshStats?
+            }
+            let state = RunState()
             let task = thumbnailProvider.refreshThumbnailsBatch(
                 for: ordered.map(\.id),
                 onScreenWindowIDs: fast.onScreenWindowIDs,
@@ -274,9 +298,15 @@ public enum LatencyBenchmark {
                 onBatchUpdate: { updates in
                     viewModel.updateThumbnails(updates)
                 },
+                onPrimaryComplete: { _ in
+                    if state.panelShown {
+                        CATransaction.flush()
+                        state.primaryRenderNs = nowNs()
+                    }
+                },
                 onComplete: { stats in
-                    thumbsDataNs = nowNs()
-                    lastStats = stats
+                    state.thumbsDataNs = nowNs()
+                    state.lastStats = stats
                 }
             )
 
@@ -289,15 +319,19 @@ public enum LatencyBenchmark {
                 triggerSymbol: "⌘"
             )
             panelController.show(on: .mouseScreen)
+            state.panelShown = true
             let tAfterShow = nowNs()
 
             await task.value
-            if thumbsDataNs == 0 {
-                thumbsDataNs = nowNs()
+            if state.thumbsDataNs == 0 {
+                state.thumbsDataNs = nowNs()
             }
             // Wait for SwiftUI/AppKit layout + CoreAnimation commit of the final thumbnail batch
             CATransaction.flush()
             let tRenderDone = nowNs()
+            if state.primaryRenderNs == 0 {
+                state.primaryRenderNs = tRenderDone
+            }
             panelController.hide()
             CATransaction.flush()
 
@@ -306,9 +340,10 @@ public enum LatencyBenchmark {
                 reconcile: ms(tAfterDispatch, tAfterReconcile),
                 show: ms(tAfterReconcile, tAfterShow),
                 syncFirstPaint: ms(tOrigin, tAfterShow),
-                thumbsData: ms(tOrigin, max(thumbsDataNs, tAfterShow)),
+                primaryRender: ms(tOrigin, state.primaryRenderNs),
+                thumbsData: ms(tOrigin, max(state.thumbsDataNs, tAfterShow)),
                 renderCommit: ms(tOrigin, tRenderDone),
-                stats: lastStats
+                stats: state.lastStats
             )
         }
 
@@ -317,7 +352,7 @@ public enum LatencyBenchmark {
             let cold = await runSession(
                 preReconciled: snapshot,
                 activeFreshnessMs: 600,
-                backgroundFreshnessMs: 1800
+                backgroundFreshnessMs: 60_000
             )
             log(String(
                 format: "COLD START (first Cmd+Tab, %d wins): dispatch=%.2fms reconcile=%.2fms show=%.2fms firstPaint=%.2fms thumbsData=%.2fms renderDone=%.2fms (fresh=%d hw=%d)",
@@ -363,15 +398,15 @@ public enum LatencyBenchmark {
         }
         log("Isolated fastReconcile (15 runs): \(summarize(isolatedFast))")
 
-        // Real production scenarios (no background capture, real panelController.show + CA render commit):
-        // 1. idle_over_1800ms_full_recapture: user idle >1.8s, all on-screen windows recaptured
-        // 2. missed_prereconcile_full_recapture: sync fastReconcile + full recapture
-        // 3. short_interval_active_only: 600ms-1.8s repeat, only active window recaptured (hw=1)
+        // Real production scenarios (Plan A: zero background capture, 60s background freshness, 2-wave refresh):
+        // 1. normal_daily_switch_under_60s: typical 0.6s-60s switch, only active window recaptured (hw=1)
+        // 2. missed_prereconcile_daily_switch: sync fastReconcile + active window recapture (hw=1)
+        // 3. long_idle_over_60s_two_wave: >60s idle, Wave 1 active ready fast + Wave 2 stale background refresh
         // 4. rapid_under_600ms_all_cached: <600ms repeat, 100% cache hit (hw=0)
         let scenarios: [(name: String, preReconcile: Bool, activeFresh: Double, bgFresh: Double)] = [
-            ("idle_over_1800ms_full_recapture", true, 0, 0),
-            ("missed_prereconcile_full_recapture", false, 0, 0),
-            ("short_interval_active_only", true, 0, 60_000),
+            ("normal_daily_switch_under_60s", true, 0, 60_000),
+            ("missed_prereconcile_daily_switch", false, 0, 60_000),
+            ("long_idle_over_60s_two_wave", true, 0, 0),
             ("rapid_under_600ms_all_cached", true, 60_000, 60_000)
         ]
 
@@ -380,6 +415,7 @@ public enum LatencyBenchmark {
             var reconcileTimes: [Double] = []
             var showTimes: [Double] = []
             var syncTimes: [Double] = []
+            var primaryRenderTimes: [Double] = []
             var thumbsDataTimes: [Double] = []
             var renderDoneTimes: [Double] = []
             var lastStats: ThumbnailRefreshStats?
@@ -395,6 +431,7 @@ public enum LatencyBenchmark {
                 reconcileTimes.append(res.reconcile)
                 showTimes.append(res.show)
                 syncTimes.append(res.syncFirstPaint)
+                primaryRenderTimes.append(res.primaryRender)
                 thumbsDataTimes.append(res.thumbsData)
                 renderDoneTimes.append(res.renderCommit)
                 lastStats = res.stats
@@ -405,6 +442,7 @@ public enum LatencyBenchmark {
             log("  reconcile + sort:         \(summarize(reconcileTimes))")
             log("  panelController.show:     \(summarize(showTimes))")
             log("  Total sync first-paint:   \(summarize(syncTimes))")
+            log("  Wave 1 PRIMARY RENDER:    \(summarize(primaryRenderTimes))")
             log("  thumbsData (=log metric): \(summarize(thumbsDataTimes))")
             log("  TOTAL to RENDER DONE:     \(summarize(renderDoneTimes))")
             if let st = lastStats {

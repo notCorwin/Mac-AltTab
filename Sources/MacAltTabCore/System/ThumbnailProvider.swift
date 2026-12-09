@@ -549,6 +549,9 @@ public final class ThumbnailProvider {
     /// Cooldown for windows whose capture repeatedly yields blank placeholders (e.g., empty solid-color notes)
     /// so we never trigger slow ScreenCaptureKit retries on every Cmd+Tab.
     private var blankCooldownUntilNs: [CGWindowID: UInt64] = [:]
+    /// Windows focused since their last thumbnail capture; refreshed even when within backgroundFreshnessMs
+    /// so mouse-driven window switches never leave stale thumbnails behind.
+    private var dirtyWindowIDs = Set<CGWindowID>()
     private var lruOrder: [CGWindowID] = []
     private let maxCacheEntries = 64
     /// Prevents repeated ScreenCaptureKit permission popups in the same session if macOS denies capture.
@@ -564,10 +567,13 @@ public final class ThumbnailProvider {
     }
 
     public func isFresh(_ windowID: CGWindowID, maxAgeMs: Double) -> Bool {
+        isFresh(windowID, maxAgeMs: maxAgeMs, nowNs: DispatchTime.now().uptimeNanoseconds)
+    }
+
+    internal func isFresh(_ windowID: CGWindowID, maxAgeMs: Double, nowNs: UInt64) -> Bool {
         guard cache[windowID] != nil, let ts = lastCapturedNs[windowID] else { return false }
-        let now = DispatchTime.now().uptimeNanoseconds
-        guard now >= ts else { return true }
-        return Double(now - ts) / 1_000_000.0 <= maxAgeMs
+        guard nowNs >= ts else { return true }
+        return Double(nowNs - ts) / 1_000_000.0 <= maxAgeMs
     }
 
     /// Updates the live set of windows currently parked in the macOS Stage Manager sidebar strip.
@@ -593,12 +599,15 @@ public final class ThumbnailProvider {
         liveStageManagerOffStageIDs.contains(windowID) || detectedStageManagerOffStageIDs.contains(windowID)
     }
 
-    /// Marks a window as actively on-stage (e.g., when it receives focus), clearing any off-stage/blank cooldowns.
+    /// Marks a window as actively on-stage (e.g., when it receives focus), clearing any off-stage/blank cooldowns
+    /// and flagging it as dirty so its thumbnail refreshes on the next switcher session even if the user later
+    /// leaves it via mouse click instead of Cmd+Tab.
     public func markWindowActive(_ windowID: CGWindowID) {
         liveStageManagerOffStageIDs.remove(windowID)
         detectedStageManagerOffStageIDs.remove(windowID)
         unavailableWindowIDs.remove(windowID)
         blankCooldownUntilNs.removeValue(forKey: windowID)
+        dirtyWindowIDs.insert(windowID)
     }
 
     private func isInBlankCooldown(_ windowID: CGWindowID, nowNs: UInt64 = DispatchTime.now().uptimeNanoseconds) -> Bool {
@@ -615,6 +624,7 @@ public final class ThumbnailProvider {
         detectedStageManagerOffStageIDs.remove(windowID)
         unavailableWindowIDs.remove(windowID)
         blankCooldownUntilNs.removeValue(forKey: windowID)
+        dirtyWindowIDs.remove(windowID)
         lruOrder.removeAll { $0 == windowID }
     }
 
@@ -625,6 +635,7 @@ public final class ThumbnailProvider {
         detectedStageManagerOffStageIDs.removeAll()
         unavailableWindowIDs.removeAll()
         blankCooldownUntilNs.removeAll()
+        dirtyWindowIDs.removeAll()
         lruOrder.removeAll()
     }
 
@@ -792,10 +803,93 @@ public final class ThumbnailProvider {
         }
     }
 
+    internal struct CaptureWavePlan: Equatable {
+        /// Wave 1: Active window (if stale) + uncached visible windows.
+        /// Launched synchronously before panel presentation so active & uncached cards render immediately.
+        let priorityIDs: [CGWindowID]
+        /// Wave 2: Cached visible background windows that are dirty or older than `backgroundFreshnessMs`,
+        /// followed by overflow windows beyond the first visible viewport. Silently refreshed while the HUD stays open.
+        let deferredIDs: [CGWindowID]
+
+        var allUrgentIDs: [CGWindowID] { priorityIDs + deferredIDs }
+    }
+
+    internal func planCaptureWaves(
+        for windowIDs: [CGWindowID],
+        onScreenWindowIDs: Set<CGWindowID>,
+        activeWindowID: CGWindowID?,
+        activeFreshnessMs: Double,
+        backgroundFreshnessMs: Double,
+        visibleLimit: Int?,
+        nowNs: UInt64 = DispatchTime.now().uptimeNanoseconds,
+        supportsFullSizeCapture: Bool = PrivateAPIs.supportsSkyLightFullSizeCapture
+    ) -> CaptureWavePlan {
+        let visibleCutoff = visibleLimit.map { max(1, $0) } ?? windowIDs.count
+        var priorityIDs: [CGWindowID] = []
+        var visibleDirtyDeferredIDs: [CGWindowID] = []
+        var visibleStaleDeferredIDs: [CGWindowID] = []
+        var overflowDeferredIDs: [CGWindowID] = []
+        priorityIDs.reserveCapacity(min(windowIDs.count, visibleCutoff))
+
+        for (idx, wid) in windowIDs.enumerated() {
+            if shouldSkipStageManagerCapture(wid, supportsFullSizeCapture: supportsFullSizeCapture) {
+                continue
+            }
+            if isInBlankCooldown(wid, nowNs: nowNs) {
+                continue
+            }
+
+            let hasCache = cache[wid] != nil
+            let isVisible = idx < visibleCutoff
+
+            if wid == activeWindowID {
+                if !hasCache || !isFresh(wid, maxAgeMs: activeFreshnessMs, nowNs: nowNs) {
+                    priorityIDs.append(wid)
+                }
+            } else if !hasCache {
+                if isVisible {
+                    priorityIDs.append(wid)
+                } else {
+                    overflowDeferredIDs.append(wid)
+                }
+            } else if onScreenWindowIDs.contains(wid) && !unavailableWindowIDs.contains(wid) {
+                let isDirtyAndStale = dirtyWindowIDs.contains(wid)
+                    && !isFresh(wid, maxAgeMs: activeFreshnessMs, nowNs: nowNs)
+                let isBackgroundStale = !isFresh(wid, maxAgeMs: backgroundFreshnessMs, nowNs: nowNs)
+                if isDirtyAndStale {
+                    if isVisible {
+                        visibleDirtyDeferredIDs.append(wid)
+                    } else {
+                        overflowDeferredIDs.append(wid)
+                    }
+                } else if isBackgroundStale {
+                    if isVisible {
+                        visibleStaleDeferredIDs.append(wid)
+                    } else {
+                        overflowDeferredIDs.append(wid)
+                    }
+                }
+            }
+        }
+
+        // Always capture the active window first within Wave 1
+        if let activeWindowID, let activeIdx = priorityIDs.firstIndex(of: activeWindowID), activeIdx > 0 {
+            priorityIDs.remove(at: activeIdx)
+            priorityIDs.insert(activeWindowID, at: 0)
+        }
+
+        let deferredIDs = visibleDirtyDeferredIDs + visibleStaleDeferredIDs + overflowDeferredIDs
+        return CaptureWavePlan(priorityIDs: priorityIDs, deferredIDs: deferredIDs)
+    }
+
     /// Ultra-fast hybrid thumbnail refresh for an active switcher session:
     /// - Uses SkyLight `CGSHWCaptureWindowList` with `fullSize` (`1 << 19`) to capture flat, un-skewed
     ///   thumbnails for active, Stage Manager sidebar, minimized, and off-Space windows directly without
     ///   spinning up ScreenCaptureKit (`replayd`).
+    /// - Splits capture into two waves:
+    ///   1. Priority wave (active window + uncached visible windows) delivered immediately in ~15-38ms.
+    ///   2. Deferred wave (cached background windows that were recently focused or exceeded `backgroundFreshnessMs`,
+    ///      plus overflow cards) refreshed silently while the HUD remains open and cancelled on early commit.
     /// - Falls back to ScreenCaptureKit only if SkyLight hardware capture is unavailable on the host OS.
     public func refreshThumbnailsBatch(
         for windowIDs: [CGWindowID],
@@ -803,25 +897,28 @@ public final class ThumbnailProvider {
         activeWindowID: CGWindowID? = nil,
         windowSizes: [CGWindowID: CGSize] = [:],
         stageManagerOffStageIDs: Set<CGWindowID>? = nil,
-        activeFreshnessMs: Double = 250,
-        backgroundFreshnessMs: Double = 1500,
+        activeFreshnessMs: Double = 600,
+        backgroundFreshnessMs: Double = 60_000,
         targetWidth: Int = 480,
         targetHeight: Int = 300,
         visibleLimit: Int? = nil,
         onBatchUpdate: @escaping @MainActor ([CGWindowID: NSImage]) -> Void,
+        onPrimaryComplete: (@MainActor (ThumbnailRefreshStats) -> Void)? = nil,
         onComplete: (@MainActor (ThumbnailRefreshStats) -> Void)? = nil
     ) -> Task<Void, Never> {
         if let stageManagerOffStageIDs {
             updateStageManagerOffStage(stageManagerOffStageIDs)
         }
         guard !isCaptureBlocked, CGPreflightScreenCaptureAccess(), !windowIDs.isEmpty else {
-            onComplete?(ThumbnailRefreshStats(
+            let emptyStats = ThumbnailRefreshStats(
                 totalWindows: windowIDs.count,
                 alreadyFreshCount: 0,
                 hwCapturedCount: 0,
                 sckFallbackCount: 0,
                 usedHardwareCapture: false
-            ))
+            )
+            onPrimaryComplete?(emptyStats)
+            onComplete?(emptyStats)
             return Task {}
         }
 
@@ -831,54 +928,26 @@ public final class ThumbnailProvider {
             unavailableWindowIDs.remove(activeWindowID)
         }
 
-        let now = DispatchTime.now().uptimeNanoseconds
-        let visibleCutoff = visibleLimit.map { max(1, $0) } ?? windowIDs.count
-        var visibleUrgentIDs: [CGWindowID] = []
-        var overflowUrgentIDs: [CGWindowID] = []
-        visibleUrgentIDs.reserveCapacity(min(windowIDs.count, visibleCutoff))
-        for (idx, wid) in windowIDs.enumerated() {
-            if shouldSkipStageManagerCapture(wid) {
-                continue
-            }
-            if isInBlankCooldown(wid, nowNs: now) {
-                continue
-            }
-            let hasCache = cache[wid] != nil
-            let needsCapture: Bool
-            if !hasCache {
-                needsCapture = true
-            } else if wid == activeWindowID {
-                needsCapture = !isFresh(wid, maxAgeMs: activeFreshnessMs)
-            } else if onScreenWindowIDs.contains(wid) && !unavailableWindowIDs.contains(wid) {
-                needsCapture = !isFresh(wid, maxAgeMs: backgroundFreshnessMs)
-            } else {
-                needsCapture = false
-            }
-            if needsCapture {
-                if idx < visibleCutoff {
-                    visibleUrgentIDs.append(wid)
-                } else {
-                    overflowUrgentIDs.append(wid)
-                }
-            }
-        }
-
-        // Prioritize the active window first within the visible batch
-        if let activeWindowID, let activeIdx = visibleUrgentIDs.firstIndex(of: activeWindowID), activeIdx > 0 {
-            visibleUrgentIDs.remove(at: activeIdx)
-            visibleUrgentIDs.insert(activeWindowID, at: 0)
-        }
-
-        let urgentIDs = visibleUrgentIDs + overflowUrgentIDs
+        let plan = planCaptureWaves(
+            for: windowIDs,
+            onScreenWindowIDs: onScreenWindowIDs,
+            activeWindowID: activeWindowID,
+            activeFreshnessMs: activeFreshnessMs,
+            backgroundFreshnessMs: backgroundFreshnessMs,
+            visibleLimit: visibleLimit
+        )
+        let urgentIDs = plan.allUrgentIDs
         let alreadyFreshCount = windowIDs.count - urgentIDs.count
         if urgentIDs.isEmpty {
-            onComplete?(ThumbnailRefreshStats(
+            let freshStats = ThumbnailRefreshStats(
                 totalWindows: windowIDs.count,
                 alreadyFreshCount: alreadyFreshCount,
                 hwCapturedCount: 0,
                 sckFallbackCount: 0,
                 usedHardwareCapture: PrivateAPIs.supportsHardwareCapture
-            ))
+            )
+            onPrimaryComplete?(freshStats)
+            onComplete?(freshStats)
             return Task {}
         }
 
@@ -886,8 +955,18 @@ public final class ThumbnailProvider {
         // returning to the caller (so CGSHWCaptureWindowList reaches WindowServer ~0.01ms after
         // the hotkey instead of waiting ~5ms for MainActor + panel.show CA commit).
         if PrivateAPIs.supportsHardwareCapture {
-            let initialBatch = visibleUrgentIDs.isEmpty ? overflowUrgentIDs : visibleUrgentIDs
-            let remainingBatch = visibleUrgentIDs.isEmpty ? [] : overflowUrgentIDs
+            let hasPrimaryWave = !plan.priorityIDs.isEmpty
+            let initialBatch = hasPrimaryWave ? plan.priorityIDs : plan.deferredIDs
+            let remainingBatch = hasPrimaryWave ? plan.deferredIDs : []
+            if !hasPrimaryWave {
+                onPrimaryComplete?(ThumbnailRefreshStats(
+                    totalWindows: windowIDs.count,
+                    alreadyFreshCount: windowIDs.count - plan.deferredIDs.count,
+                    hwCapturedCount: 0,
+                    sckFallbackCount: 0,
+                    usedHardwareCapture: true
+                ))
+            }
             let initialCaptureTask = Self.launchHardwareCaptureTask(
                 windowIDs: initialBatch,
                 windowSizes: windowSizes,
@@ -912,8 +991,18 @@ public final class ThumbnailProvider {
                 let initialUpdates = self.commitHardwareCaptureOutcome(initialOutcome, onBatchUpdate: onBatchUpdate)
                 hwCapturedIDs.formUnion(initialUpdates.keys)
 
+                if hasPrimaryWave {
+                    onPrimaryComplete?(ThumbnailRefreshStats(
+                        totalWindows: windowIDs.count,
+                        alreadyFreshCount: alreadyFreshCount,
+                        hwCapturedCount: hwCapturedIDs.count,
+                        sckFallbackCount: 0,
+                        usedHardwareCapture: true
+                    ))
+                }
+
                 if !remainingBatch.isEmpty {
-                    let overflowUpdates = await self.captureHardwareBatch(
+                    let deferredUpdates = await self.captureHardwareBatch(
                         windowIDs: remainingBatch,
                         windowSizes: windowSizes,
                         targetWidth: targetWidth,
@@ -921,7 +1010,7 @@ public final class ThumbnailProvider {
                         onBatchUpdate: onBatchUpdate
                     )
                     guard !Task.isCancelled else { return }
-                    hwCapturedIDs.formUnion(overflowUpdates.keys)
+                    hwCapturedIDs.formUnion(deferredUpdates.keys)
                 }
 
                 let hwCount = hwCapturedIDs.count
@@ -982,13 +1071,15 @@ public final class ThumbnailProvider {
                 onBatchUpdate: onBatchUpdate
             )
             guard !Task.isCancelled else { return }
-            onComplete?(ThumbnailRefreshStats(
+            let sckStats = ThumbnailRefreshStats(
                 totalWindows: windowIDs.count,
                 alreadyFreshCount: alreadyFreshCount,
                 hwCapturedCount: 0,
                 sckFallbackCount: sckCount,
                 usedHardwareCapture: false
-            ))
+            )
+            onPrimaryComplete?(sckStats)
+            onComplete?(sckStats)
         }
     }
 
@@ -1339,15 +1430,17 @@ public final class ThumbnailProvider {
         return config
     }
 
-    private func store(_ image: NSImage, for windowID: CGWindowID, capturedAtNs: UInt64) {
+    internal func store(_ image: NSImage, for windowID: CGWindowID, capturedAtNs: UInt64) {
         cache[windowID] = image
         lastCapturedNs[windowID] = capturedAtNs
+        dirtyWindowIDs.remove(windowID)
         lruOrder.removeAll { $0 == windowID }
         lruOrder.append(windowID)
         while lruOrder.count > maxCacheEntries, let evicted = lruOrder.first {
             lruOrder.removeFirst()
             cache.removeValue(forKey: evicted)
             lastCapturedNs.removeValue(forKey: evicted)
+            dirtyWindowIDs.remove(evicted)
         }
     }
 }
