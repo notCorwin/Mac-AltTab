@@ -10,6 +10,12 @@
 curl -fsSL https://raw.githubusercontent.com/notCorwin/Mac-AltTab/main/install.sh | bash
 ```
 
+从源码构建安装：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/notCorwin/Mac-AltTab/main/install.sh | bash -s -- --source
+```
+
 ## 需要的系统权限
 
 首次运行会自动弹出设置面板引导授权：
