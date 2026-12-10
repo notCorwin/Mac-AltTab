@@ -135,7 +135,7 @@ struct WindowFilterTests {
 
     @Test("WindowDiscovery discovers visible in-process standard window and hides it after close")
     @MainActor
-    func discoversOwnVisibleStandardWindow() {
+    func discoversOwnVisibleStandardWindow() async {
         _ = NSApplication.shared
 
         let win = NSWindow(
@@ -172,7 +172,7 @@ struct WindowFilterTests {
         #expect(visibleResult.windows.contains(where: { $0.id == wid && $0.title == "Mac AltTab 设置" }))
         #expect(!visibleResult.windows.contains(where: { $0.id == hudWid }))
 
-        let fullResult = discovery.discover()
+        let fullResult = await discovery.discoverAsync()
         #expect(fullResult.windows.contains(where: { $0.id == wid && $0.title == "Mac AltTab 设置" }))
         #expect(!fullResult.windows.contains(where: { $0.id == hudWid }))
 

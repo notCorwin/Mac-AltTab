@@ -124,7 +124,6 @@ public final class HotkeyInterceptor {
     public var isSwitcherActive: Bool = false
 
     public var onAction: ((HotkeyAction) -> Void)?
-    public var onActionWithTimestamp: ((HotkeyAction, UInt64) -> Void)?
     public var onTriggerModifierDown: (() -> Void)?
 
     private var eventTap: CFMachPort?
@@ -185,8 +184,7 @@ public final class HotkeyInterceptor {
     fileprivate func handleEvent(
         type: CGEventType,
         keyCode: Int64,
-        flags: CGEventFlags,
-        timestampNs: UInt64
+        flags: CGEventFlags
     ) -> Bool {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
             if let tap = eventTap {
@@ -229,13 +227,8 @@ public final class HotkeyInterceptor {
 
             // Dispatch asynchronously on next main turn to keep CGEventTap callback latency sub-millisecond
             let handler = onAction
-            let timedHandler = onActionWithTimestamp
             DispatchQueue.main.async {
-                if let timedHandler {
-                    timedHandler(action, timestampNs)
-                } else {
-                    handler?(action)
-                }
+                handler?(action)
             }
         }
 
@@ -249,7 +242,6 @@ private func hotkeyTapCallback(
     event: CGEvent,
     refcon: UnsafeMutableRawPointer?
 ) -> Unmanaged<CGEvent>? {
-    let timestampNs = DispatchTime.now().uptimeNanoseconds
     guard let refcon else {
         return Unmanaged.passUnretained(event)
     }
@@ -257,7 +249,7 @@ private func hotkeyTapCallback(
     let keyCode = event.getIntegerValueField(.keyboardEventKeycode)
     let flags = event.flags
     let shouldConsume = MainActor.assumeIsolated {
-        interceptor.handleEvent(type: type, keyCode: keyCode, flags: flags, timestampNs: timestampNs)
+        interceptor.handleEvent(type: type, keyCode: keyCode, flags: flags)
     }
     return shouldConsume ? nil : Unmanaged.passUnretained(event)
 }

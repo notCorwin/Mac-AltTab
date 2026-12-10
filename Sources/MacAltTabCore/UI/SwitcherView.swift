@@ -19,11 +19,6 @@ public final class SwitcherViewModel: ObservableObject {
 
     public init() {}
 
-    public func updateThumbnail(_ image: NSImage, for windowID: CGWindowID) {
-        guard let idx = items.firstIndex(where: { $0.id == windowID }) else { return }
-        items[idx].thumbnail = image
-    }
-
     /// Applies multiple refreshed thumbnails in a single `@Published` mutation to avoid N redundant SwiftUI diffs.
     public func updateThumbnails(_ updates: [CGWindowID: NSImage]) {
         guard !updates.isEmpty, !items.isEmpty else { return }

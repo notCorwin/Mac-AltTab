@@ -69,25 +69,13 @@ struct PrivateAPIsOptimizationTests {
         #expect(!observer.hasWindowServerNotifications)
     }
 
-    @Test("Batch hardware capture guards empty, null, and cancelled requests safely")
-    func batchCaptureGuards() {
-        let empty = PrivateAPIs.captureWindowsFast(windows: [])
-        #expect(empty.captured.isEmpty)
-        #expect(empty.stageManagerOffStage.isEmpty)
-        #expect(empty.unavailable.isEmpty)
-
-        let cancelled = PrivateAPIs.captureWindowsFast(
-            windows: [(id: 12345, expectedSize: CGSize(width: 800, height: 600))],
-            isCancelled: { true }
-        )
-        #expect(cancelled.captured.isEmpty)
-        #expect(cancelled.unavailable.isEmpty)
-
-        let nullOnly = PrivateAPIs.captureWindowsFast(
-            windows: [(id: kCGNullWindowID, expectedSize: nil)]
-        )
-        #expect(nullOnly.captured.isEmpty)
-        #expect(nullOnly.unavailable.isEmpty)
+    @Test("Fast hardware capture safely rejects null window ID")
+    func fastCaptureGuards() {
+        if case .unavailable = PrivateAPIs.captureWindowFast(windowID: kCGNullWindowID) {
+            // expected
+        } else {
+            Issue.record("Expected .unavailable for kCGNullWindowID")
+        }
     }
 
     @Test("Remote AX token fallback safely rejects invalid inputs")

@@ -31,13 +31,6 @@ public final class MRUTracker: @unchecked Sendable {
         orderedIDs.removeAll { $0 == windowID }
     }
 
-    /// Remove all windows owned by a terminated process (pass their known IDs).
-    public func prune(keeping liveWindowIDs: Set<CGWindowID>) {
-        lock.lock()
-        defer { lock.unlock() }
-        orderedIDs.removeAll { !liveWindowIDs.contains($0) }
-    }
-
     /// Current raw MRU snapshot.
     public var snapshot: [CGWindowID] {
         lock.lock()

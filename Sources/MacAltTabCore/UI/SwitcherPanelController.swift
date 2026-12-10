@@ -9,25 +9,19 @@ public final class SwitcherPanelController {
     private let hostingView: NSHostingView<SwitcherView>
     public let viewModel: SwitcherViewModel
 
-    private var outsideClickMonitor: Any?
-    private var localOutsideClickMonitor: Any?
-    private var globalMouseMoveMonitor: Any?
-    private var localMouseMoveMonitor: Any?
+    private var eventMonitors: [Any] = []
     private var pointerHoverGate = PointerHoverGate()
     private var lastShadowSize: CGSize = .zero
     private var isWarmedUp = false
     private var pendingMonitorInstall = false
     public var onOutsideClick: (() -> Void)?
 
-    public var isVisible: Bool {
-        panel.isVisible
-    }
+    public var isVisible: Bool { panel.isVisible }
 
     public init(viewModel: SwitcherViewModel) {
         self.viewModel = viewModel
         self.hostingView = NSHostingView(rootView: SwitcherView(viewModel: viewModel))
-        // Disable automatic AppKit window resizing from NSHostingView intrinsicContentSize,
-        // which otherwise expands the panel down-right from its top-left corner after SwiftUI updates.
+        // Disable automatic AppKit window resizing from NSHostingView intrinsicContentSize.
         self.hostingView.sizingOptions = []
 
         let panel = NSPanel(
@@ -57,97 +51,56 @@ public final class SwitcherPanelController {
         self.panel = panel
     }
 
-    /// Computes optimal grid column count based on target screen width and card size.
     public func computeColumns(
         itemCount: Int,
         screenTarget: SwitcherScreenTarget,
         cardSize: CardSizePreset
     ) -> Int {
-        let screen = targetScreen(for: screenTarget)
-        return SwitcherLayout.computeColumns(
+        SwitcherLayout.computeColumns(
             itemCount: itemCount,
-            visibleFrame: screen.visibleFrame,
+            visibleFrame: targetScreen(for: screenTarget).visibleFrame,
             cardSize: cardSize
         )
     }
 
-    /// Eagerly constructs the multi-card SwiftUI WindowCardView + VisualEffectBackground view graph
-    /// and materializes the NSPanel WindowServer backing store offscreen at startup so the very first
-    /// Cmd+Tab never pays the ~30-90ms cold SwiftUI + WindowServer backdrop initialization penalty.
+    /// Eagerly constructs the multi-card SwiftUI view graph and materializes the NSPanel backing store
+    /// offscreen at startup so the first Cmd+Tab never pays cold SwiftUI + backdrop initialization cost.
     public func warmUp() {
         guard !isWarmedUp, !panel.isVisible else { return }
         isWarmedUp = true
 
         let dummyIcon = NSWorkspace.shared.icon(for: .application)
         let dummyThumb: NSImage? = {
+            let bitmapInfo = CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
             guard let ctx = CGContext(
-                data: nil,
-                width: 16,
-                height: 10,
-                bitsPerComponent: 8,
-                bytesPerRow: 16 * 4,
-                space: CGColorSpaceCreateDeviceRGB(),
-                bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+                data: nil, width: 16, height: 10, bitsPerComponent: 8, bytesPerRow: 16 * 4,
+                space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: bitmapInfo
             ), let cg = ctx.makeImage() else { return nil }
             return NSImage(cgImage: cg, size: NSSize(width: 16, height: 10))
         }()
 
-        // Warm a realistic 2x3 multi-card grid with full footer hints so LazyVStack, HStack,
-        // WindowCardView (selected + unselected), and shortcut badges are all initialized.
-        // Keep the warmed view graph mounted (never reset items to []) so SwiftUI does not tear down
-        // windowGrid + ScrollView + footerBar and pay a ~25-35ms rebuild cost on the first real Cmd+Tab.
         let dummyItems: [SwitcherWindowItem] = (1...6).map { idx in
             let info = WindowInfo(
                 id: CGWindowID(UInt32.max - UInt32(idx)),
                 pid: -1,
                 appName: "Warmup",
-                bundleIdentifier: nil,
                 title: "Warmup \(idx)",
-                frame: CGRect(x: 0, y: 0, width: 640, height: 400),
-                isMinimized: false,
-                isHidden: false,
-                isOnActiveSpace: true,
-                isFullscreen: false
+                frame: CGRect(x: 0, y: 0, width: 640, height: 400)
             )
             return SwitcherWindowItem(info: info, appIcon: dummyIcon, thumbnail: dummyThumb)
         }
 
-        let visible = (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame ?? CGRect(x: 0, y: 0, width: 1440, height: 900)
-        let warmSize = SwitcherLayout.panelSize(
-            itemCount: dummyItems.count,
-            columns: 3,
-            cardSize: viewModel.cardSize,
-            showThumbnails: true,
-            visibleFrame: visible
-        )
-        let warmFrame = SwitcherLayout.centeredFrame(size: warmSize, in: visible)
-
-        panel.alphaValue = 0
-        panel.ignoresMouseEvents = true
-        viewModel.applySession(
+        stageOffscreen(
             items: dummyItems,
-            selectedIndex: 1,
             columns: 3,
             cardSize: viewModel.cardSize,
             showThumbnails: true,
-            triggerSymbol: viewModel.triggerSymbol
+            triggerSymbol: viewModel.triggerSymbol,
+            visibleFrame: (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame ?? CGRect(x: 0, y: 0, width: 1440, height: 900)
         )
-        panel.setFrame(warmFrame, display: false)
-        hostingView.frame = NSRect(origin: .zero, size: warmFrame.size)
-        hostingView.layoutSubtreeIfNeeded()
-        hostingView.displayIfNeeded()
-        panel.orderFrontRegardless()
-        panel.invalidateShadow()
-        lastShadowSize = warmFrame.size
-        CATransaction.flush()
-        panel.orderOut(nil)
-        panel.ignoresMouseEvents = false
-        panel.alphaValue = 1
     }
 
-    /// Pre-stages the real discovered window grid into the hidden panel off the hotkey critical path
-    /// (e.g., right after startup discovery completes) so the very first Cmd+Tab matches the exact
-    /// column count, card count, and window shadow size with zero cold layout/shadow penalty.
+    /// Pre-stages the real discovered window grid into the hidden panel off the hotkey critical path.
     public func prestageLayout(
         items: [SwitcherWindowItem],
         columns: Int,
@@ -157,16 +110,29 @@ public final class SwitcherPanelController {
         screenTarget: SwitcherScreenTarget
     ) {
         guard !panel.isVisible, !items.isEmpty else { return }
-        let screen = targetScreen(for: screenTarget)
-        let visible = screen.visibleFrame
-        let size = SwitcherLayout.panelSize(
-            itemCount: items.count,
+        stageOffscreen(
+            items: items,
             columns: columns,
             cardSize: cardSize,
             showThumbnails: showThumbnails,
-            visibleFrame: visible
+            triggerSymbol: triggerSymbol,
+            visibleFrame: targetScreen(for: screenTarget).visibleFrame
         )
-        let frame = SwitcherLayout.centeredFrame(size: size, in: visible)
+    }
+
+    private func stageOffscreen(
+        items: [SwitcherWindowItem],
+        columns: Int,
+        cardSize: CardSizePreset,
+        showThumbnails: Bool,
+        triggerSymbol: String,
+        visibleFrame: CGRect
+    ) {
+        let size = SwitcherLayout.panelSize(
+            itemCount: items.count, columns: columns, cardSize: cardSize,
+            showThumbnails: showThumbnails, visibleFrame: visibleFrame
+        )
+        let frame = SwitcherLayout.centeredFrame(size: size, in: visibleFrame)
 
         panel.alphaValue = 0
         panel.ignoresMouseEvents = true
@@ -218,9 +184,7 @@ public final class SwitcherPanelController {
     }
 
     private func layoutAndPresent(on target: SwitcherScreenTarget, reinstallMonitors: Bool) {
-        let screen = targetScreen(for: target)
-        let visible = screen.visibleFrame
-
+        let visible = targetScreen(for: target).visibleFrame
         let size = SwitcherLayout.panelSize(
             itemCount: viewModel.items.count,
             columns: viewModel.columns,
@@ -235,20 +199,16 @@ public final class SwitcherPanelController {
         hostingView.frame = NSRect(origin: .zero, size: frame.size)
         hostingView.layoutSubtreeIfNeeded()
         let needsShadowInvalidation = lastShadowSize != frame.size
-        if needsShadowInvalidation {
-            lastShadowSize = frame.size
-        }
+        if needsShadowInvalidation { lastShadowSize = frame.size }
         panel.orderFrontRegardless()
 
-        // Defer window shadow recomputation and global NSEvent monitor registration (~0.5-3ms)
-        // to the next RunLoop turn so the first frame commits to WindowServer immediately.
         if needsShadowInvalidation {
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.panel.isVisible else { return }
                 self.panel.invalidateShadow()
             }
         }
-        if reinstallMonitors && outsideClickMonitor == nil && !pendingMonitorInstall {
+        if reinstallMonitors && eventMonitors.isEmpty && !pendingMonitorInstall {
             pendingMonitorInstall = true
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.pendingMonitorInstall else { return }
@@ -265,10 +225,8 @@ public final class SwitcherPanelController {
             return NSScreen.screens.first ?? NSScreen.main ?? NSScreen()
         case .mouseScreen:
             let mouseLoc = NSEvent.mouseLocation
-            if let screen = NSScreen.screens.first(where: { NSMouseInRect(mouseLoc, $0.frame, false) }) {
-                return screen
-            }
-            return NSScreen.main ?? NSScreen.screens.first ?? NSScreen()
+            return NSScreen.screens.first(where: { NSMouseInRect(mouseLoc, $0.frame, false) })
+                ?? NSScreen.main ?? NSScreen.screens.first ?? NSScreen()
         case .activeWindowScreen:
             return NSScreen.main ?? NSScreen.screens.first ?? NSScreen()
         }
@@ -276,72 +234,45 @@ public final class SwitcherPanelController {
 
     private func installEventMonitors() {
         removeEventMonitors()
-        outsideClickMonitor = NSEvent.addGlobalMonitorForEvents(
-            matching: [.leftMouseDown, .rightMouseDown]
-        ) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                guard let self, self.panel.isVisible else { return }
-                let clickLoc = NSEvent.mouseLocation
-                if !self.panel.frame.contains(clickLoc) {
+        let clickMask: NSEvent.EventTypeMask = [.leftMouseDown, .rightMouseDown]
+
+        let monitors: [Any?] = [
+            NSEvent.addGlobalMonitorForEvents(matching: clickMask) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self, self.panel.isVisible, !self.panel.frame.contains(NSEvent.mouseLocation) else { return }
                     self.onOutsideClick?()
                 }
-            }
-        }
-
-        localOutsideClickMonitor = NSEvent.addLocalMonitorForEvents(
-            matching: [.leftMouseDown, .rightMouseDown]
-        ) { [weak self] event in
-            MainActor.assumeIsolated {
-                guard let self, self.panel.isVisible else { return }
-                if event.window !== self.panel && !self.panel.frame.contains(NSEvent.mouseLocation) {
+            },
+            NSEvent.addLocalMonitorForEvents(matching: clickMask) { [weak self] event in
+                MainActor.assumeIsolated {
+                    guard let self, self.panel.isVisible,
+                          event.window !== self.panel, !self.panel.frame.contains(NSEvent.mouseLocation) else { return }
                     self.onOutsideClick?()
                 }
+                return event
+            },
+            NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved]) { [weak self] _ in
+                Task { @MainActor [weak self] in self?.handleMouseMoved() }
+            },
+            NSEvent.addLocalMonitorForEvents(matching: [.mouseMoved]) { [weak self] event in
+                Task { @MainActor [weak self] in self?.handleMouseMoved() }
+                return event
             }
-            return event
-        }
-
-        globalMouseMoveMonitor = NSEvent.addGlobalMonitorForEvents(
-            matching: [.mouseMoved]
-        ) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                self?.handleMouseMoved()
-            }
-        }
-
-        localMouseMoveMonitor = NSEvent.addLocalMonitorForEvents(
-            matching: [.mouseMoved]
-        ) { [weak self] event in
-            Task { @MainActor [weak self] in
-                self?.handleMouseMoved()
-            }
-            return event
-        }
+        ]
+        eventMonitors = monitors.compactMap { $0 }
     }
 
     private func handleMouseMoved() {
         guard panel.isVisible else { return }
-        if pointerHoverGate.recordPointerMove(to: NSEvent.mouseLocation),
-           !viewModel.isPointerHoverActive {
+        if pointerHoverGate.recordPointerMove(to: NSEvent.mouseLocation), !viewModel.isPointerHoverActive {
             viewModel.isPointerHoverActive = true
         }
     }
 
     private func removeEventMonitors() {
-        if let monitor = outsideClickMonitor {
+        for monitor in eventMonitors {
             NSEvent.removeMonitor(monitor)
-            outsideClickMonitor = nil
         }
-        if let monitor = localOutsideClickMonitor {
-            NSEvent.removeMonitor(monitor)
-            localOutsideClickMonitor = nil
-        }
-        if let monitor = globalMouseMoveMonitor {
-            NSEvent.removeMonitor(monitor)
-            globalMouseMoveMonitor = nil
-        }
-        if let monitor = localMouseMoveMonitor {
-            NSEvent.removeMonitor(monitor)
-            localMouseMoveMonitor = nil
-        }
+        eventMonitors.removeAll()
     }
 }

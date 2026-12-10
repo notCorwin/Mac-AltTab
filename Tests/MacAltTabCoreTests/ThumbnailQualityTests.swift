@@ -31,13 +31,13 @@ struct ThumbnailQualityTests {
             ctx.setFillColor(CGColor(red: 0.35, green: 0.35, blue: 0.35, alpha: 1))
             ctx.fill(CGRect(x: 0, y: 0, width: 160, height: 100))
         }
-        #expect(ThumbnailQuality.isLikelyBlankPlaceholder(solidGray))
+        #expect(ThumbnailQuality.processThumbnail(solidGray) == nil)
 
         let solidBlack = makeTestImage { ctx in
             ctx.setFillColor(CGColor(red: 0, green: 0, blue: 0, alpha: 1))
             ctx.fill(CGRect(x: 0, y: 0, width: 160, height: 100))
         }
-        #expect(ThumbnailQuality.isLikelyBlankPlaceholder(solidBlack))
+        #expect(ThumbnailQuality.processThumbnail(solidBlack) == nil)
     }
 
     @Test("Detects rounded gray placeholder with transparent corners as blank")
@@ -54,7 +54,7 @@ struct ThumbnailQualityTests {
             ctx.addPath(path)
             ctx.fillPath()
         }
-        #expect(ThumbnailQuality.isLikelyBlankPlaceholder(roundedGray))
+        #expect(ThumbnailQuality.processThumbnail(roundedGray) == nil)
     }
 
     @Test("Detects completely transparent image as blank")
@@ -62,7 +62,7 @@ struct ThumbnailQualityTests {
         let empty = makeTestImage { ctx in
             ctx.clear(CGRect(x: 0, y: 0, width: 160, height: 100))
         }
-        #expect(ThumbnailQuality.isLikelyBlankPlaceholder(empty))
+        #expect(ThumbnailQuality.processThumbnail(empty) == nil)
     }
 
     @Test("Accepts real dark window screenshot with titlebar and content")
@@ -78,7 +78,7 @@ struct ThumbnailQualityTests {
             ctx.fill(CGRect(x: 16, y: 60, width: 72, height: 6))
             ctx.fill(CGRect(x: 16, y: 46, width: 96, height: 6))
         }
-        #expect(!ThumbnailQuality.isLikelyBlankPlaceholder(realDark))
+        #expect(ThumbnailQuality.processThumbnail(realDark) != nil)
     }
 
     @Test("Trims transparent and faint drop-shadow margins while preserving top-left orientation")
@@ -97,10 +97,9 @@ struct ThumbnailQualityTests {
             ctx.fill(CGRect(x: 35, y: 95, width: 20, height: 12))
         }
 
-        let trimmed = ThumbnailQuality.trimmingTransparentMargins(padded)
-        #expect(trimmed.width == 140)
-        #expect(trimmed.height == 80)
-        #expect(!ThumbnailQuality.isLikelyBlankPlaceholder(trimmed))
+        let trimmed = ThumbnailQuality.processThumbnail(padded, maxWidth: 640, maxHeight: 400)
+        #expect(trimmed?.width == 140)
+        #expect(trimmed?.height == 80)
     }
 
     @Test("Rejects rounded gray placeholder even with drop shadow and uniform semi-transparent box")
@@ -128,14 +127,14 @@ struct ThumbnailQualityTests {
             ctx.addPath(bodyPath)
             ctx.fillPath()
         }
-        #expect(ThumbnailQuality.isLikelyBlankPlaceholder(shadowedRounded))
+        #expect(ThumbnailQuality.processThumbnail(shadowedRounded) == nil)
 
         let flatTranslucent = makeTestImage(width: 240, height: 160) { ctx in
             ctx.clear(CGRect(x: 0, y: 0, width: 240, height: 160))
             ctx.setFillColor(CGColor(red: 0.15, green: 0.15, blue: 0.18, alpha: 0.55))
             ctx.fill(CGRect(x: 0, y: 0, width: 240, height: 160))
         }
-        #expect(ThumbnailQuality.isLikelyBlankPlaceholder(flatTranslucent))
+        #expect(ThumbnailQuality.processThumbnail(flatTranslucent) == nil)
     }
 
     @Test("Preserves transparent Ghostty-style terminal with titlebar and prompt uncropped")
@@ -160,10 +159,9 @@ struct ThumbnailQualityTests {
             }
         }
 
-        let trimmed = ThumbnailQuality.trimmingTransparentMargins(ghostty)
-        #expect(trimmed.width == 640)
-        #expect(trimmed.height == 400)
-        #expect(!ThumbnailQuality.isLikelyBlankPlaceholder(trimmed))
+        let trimmed = ThumbnailQuality.processThumbnail(ghostty, maxWidth: 640, maxHeight: 400)
+        #expect(trimmed?.width == 640)
+        #expect(trimmed?.height == 400)
     }
 
     @Test("Preserves borderless transparent terminal with monochrome text")
@@ -177,10 +175,9 @@ struct ThumbnailQualityTests {
             }
         }
 
-        let trimmed = ThumbnailQuality.trimmingTransparentMargins(borderless)
-        #expect(trimmed.width == 640)
-        #expect(trimmed.height == 400)
-        #expect(!ThumbnailQuality.isLikelyBlankPlaceholder(trimmed))
+        let trimmed = ThumbnailQuality.processThumbnail(borderless, maxWidth: 640, maxHeight: 400)
+        #expect(trimmed?.width == 640)
+        #expect(trimmed?.height == 400)
     }
 
     @Test("Preserves semi-transparent terminal with text (background-opacity = 0.5)")
@@ -196,10 +193,9 @@ struct ThumbnailQualityTests {
             }
         }
 
-        let trimmed = ThumbnailQuality.trimmingTransparentMargins(translucent)
-        #expect(trimmed.width == 640)
-        #expect(trimmed.height == 400)
-        #expect(!ThumbnailQuality.isLikelyBlankPlaceholder(trimmed))
+        let trimmed = ThumbnailQuality.processThumbnail(translucent, maxWidth: 640, maxHeight: 400)
+        #expect(trimmed?.width == 640)
+        #expect(trimmed?.height == 400)
     }
 
     @Test("Accepts sparse opaque dark terminal with single prompt line")
@@ -213,7 +209,7 @@ struct ThumbnailQualityTests {
             }
         }
 
-        #expect(!ThumbnailQuality.isLikelyBlankPlaceholder(sparseOpaque))
+        #expect(ThumbnailQuality.processThumbnail(sparseOpaque, maxWidth: 640, maxHeight: 400) != nil)
     }
 
     @Test("Single-pass processThumbnail downscales, trims shadow padding, rejects blanks, and preserves Ghostty")

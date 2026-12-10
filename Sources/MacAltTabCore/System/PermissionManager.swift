@@ -62,12 +62,6 @@ public final class PermissionManager: ObservableObject {
         refreshStatus()
     }
 
-    /// Triggers the macOS Screen Recording permission request.
-    public func promptScreenRecording() {
-        _ = CGRequestScreenCaptureAccess()
-        refreshStatus()
-    }
-
     /// Opens System Settings directly to Privacy & Security -> Accessibility.
     public func openAccessibilitySettings() {
         if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
