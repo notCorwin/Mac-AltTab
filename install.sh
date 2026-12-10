@@ -11,22 +11,6 @@ info() { printf '==> %s\n' "$*"; }
 die()  { printf 'Error: %s\n' "$*" >&2; exit 1; }
 trap '[[ -n "$TMP_DIR" ]] && rm -rf "$TMP_DIR"' EXIT
 
-FROM_SOURCE=0
-case "${1:-}" in
-    "") ;;
-    --source) FROM_SOURCE=1 ;;
-    -h|--help)
-        cat <<EOF
-Usage: install.sh [--source]
-  (default)  Download and install the latest release
-  --source   Build and install from source
-EOF
-        exit 0
-        ;;
-    *) die "Unknown option: $1 (usage: install.sh [--source])" ;;
-esac
-[[ $# -le 1 ]] || die "Too many arguments (usage: install.sh [--source])"
-
 [[ "$(uname -s)" == "Darwin" ]] || die "Mac AltTab only supports macOS."
 macos_major="$(sw_vers -productVersion | cut -d. -f1)"
 (( macos_major >= 14 )) || die "Mac AltTab requires macOS 14.0 or later."
@@ -58,7 +42,7 @@ install_app() {
     open "$dst"
 }
 
-if (( FROM_SOURCE )); then
+if [[ "${SOURCE:-0}" == "1" ]]; then
     xcode-select -p >/dev/null 2>&1 || die "Xcode Command Line Tools required (run: xcode-select --install)"
 
     repo=""
