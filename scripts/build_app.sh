@@ -70,12 +70,17 @@ ICONSET_DIR="$BUILD_DIR/AppIcon.iconset"
 rm -rf "$ICONSET_DIR"
 mkdir -p "$ICONSET_DIR"
 
-swift - "$ICONSET_DIR" <<'SWIFT'
+swift - "$ROOT_DIR/assets/icon.svg" "$ICONSET_DIR" <<'SWIFT'
 import AppKit
-import CoreGraphics
 
-let outDir = CommandLine.arguments[1]
-let sizes: [(String, CGFloat)] = [
+let iconPath = CommandLine.arguments[1]
+let iconset = URL(fileURLWithPath: CommandLine.arguments[2], isDirectory: true)
+guard let icon = NSImage(contentsOfFile: iconPath), icon.isValid else {
+    fputs("Error: Could not load app icon at \(iconPath)\n", stderr)
+    exit(1)
+}
+
+let sizes: [(String, Int)] = [
     ("icon_16x16.png", 16),
     ("icon_16x16@2x.png", 32),
     ("icon_32x32.png", 32),
@@ -88,12 +93,11 @@ let sizes: [(String, CGFloat)] = [
     ("icon_512x512@2x.png", 1024)
 ]
 
-func renderIcon(size: CGFloat) -> Data? {
-    let pixelSize = Int(size)
-    guard let rep = NSBitmapImageRep(
+func renderIcon(_ icon: NSImage, size: Int) -> Data? {
+    guard let bitmap = NSBitmapImageRep(
         bitmapDataPlanes: nil,
-        pixelsWide: pixelSize,
-        pixelsHigh: pixelSize,
+        pixelsWide: size,
+        pixelsHigh: size,
         bitsPerSample: 8,
         samplesPerPixel: 4,
         hasAlpha: true,
@@ -101,66 +105,21 @@ func renderIcon(size: CGFloat) -> Data? {
         colorSpaceName: .deviceRGB,
         bytesPerRow: 0,
         bitsPerPixel: 0
-    ) else { return nil }
+    ), let context = NSGraphicsContext(bitmapImageRep: bitmap) else { return nil }
 
     NSGraphicsContext.saveGraphicsState()
-    NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
-    guard let ctx = NSGraphicsContext.current?.cgContext else { return nil }
-
-    let rect = CGRect(x: 0, y: 0, width: size, height: size)
-    let inset = size * 0.06
-    let cardRect = rect.insetBy(dx: inset, dy: inset)
-    let cornerRadius = size * 0.22
-
-    // Background squircle with vibrant gradient matching assets/icon.svg
-    let bgPath = CGPath(roundedRect: cardRect, cornerWidth: cornerRadius, cornerHeight: cornerRadius, transform: nil)
-    ctx.saveGState()
-    ctx.addPath(bgPath)
-    ctx.clip()
-
-    let colors = [
-        CGColor(red: 0.75, green: 0.15, blue: 0.83, alpha: 1.0),
-        CGColor(red: 0.43, green: 0.16, blue: 0.85, alpha: 1.0)
-    ] as CFArray
-    if let gradient = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: colors, locations: [0.0, 1.0]) {
-        ctx.drawLinearGradient(
-            gradient,
-            start: CGPoint(x: 0, y: size),
-            end: CGPoint(x: size, y: 0),
-            options: []
-        )
-    }
-    ctx.restoreGState()
-
-    // Draw two overlapping window cards to represent window-by-window Alt+Tab switching
-    let backWin = CGRect(x: size * 0.20, y: size * 0.36, width: size * 0.46, height: size * 0.36)
-    let backPath = CGPath(roundedRect: backWin, cornerWidth: size * 0.055, cornerHeight: size * 0.055, transform: nil)
-    ctx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 0.35))
-    ctx.addPath(backPath)
-    ctx.fillPath()
-
-    let frontWin = CGRect(x: size * 0.34, y: size * 0.22, width: size * 0.48, height: size * 0.38)
-    let frontPath = CGPath(roundedRect: frontWin, cornerWidth: size * 0.06, cornerHeight: size * 0.06, transform: nil)
-    ctx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 0.96))
-    ctx.addPath(frontPath)
-    ctx.fillPath()
-
-    // Accent titlebar bar inside the front window
-    let barRect = CGRect(x: frontWin.minX + size * 0.05, y: frontWin.maxY - size * 0.10, width: frontWin.width - size * 0.10, height: size * 0.045)
-    let barPath = CGPath(roundedRect: barRect, cornerWidth: size * 0.02, cornerHeight: size * 0.02, transform: nil)
-    ctx.setFillColor(CGColor(red: 0.56, green: 0.16, blue: 0.84, alpha: 0.78))
-    ctx.addPath(barPath)
-    ctx.fillPath()
-
-    NSGraphicsContext.restoreGraphicsState()
-    return rep.representation(using: .png, properties: [:])
+    defer { NSGraphicsContext.restoreGraphicsState() }
+    NSGraphicsContext.current = context
+    icon.draw(in: NSRect(x: 0, y: 0, width: size, height: size), from: .zero, operation: .copy, fraction: 1)
+    return bitmap.representation(using: .png, properties: [:])
 }
 
 for (name, size) in sizes {
-    if let data = renderIcon(size: size) {
-        let url = URL(fileURLWithPath: outDir).appendingPathComponent(name)
-        try? data.write(to: url)
+    guard let data = renderIcon(icon, size: size) else {
+        fputs("Error: Could not render \(name) from \(iconPath)\n", stderr)
+        exit(1)
     }
+    try data.write(to: iconset.appendingPathComponent(name))
 }
 SWIFT
 
