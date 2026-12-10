@@ -1,0 +1,77 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Release tag to build and attach archive to (e.g. v1.1.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve release tag and version
+        id: meta
+        run: |
+          set -euo pipefail
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            TAG="${{ inputs.release_tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          case "$TAG" in
+            v*) VERSION="${TAG#v}" ;;
+            *) VERSION="$TAG"; TAG="v${TAG}" ;;
+          esac
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+      - name: Run Swift tests
+        run: swift test
+
+      - name: Build universal app bundle
+        env:
+          APP_VERSION: ${{ steps.meta.outputs.version }}
+          BUILD_ARCHS: "arm64 x86_64"
+          CODESIGN_IDENTITY: "-"
+        run: |
+          set -euo pipefail
+          bash scripts/build_app.sh
+          lipo build/MacAltTab.app/Contents/MacOS/MacAltTab -verify_arch arm64 x86_64
+          codesign --verify --all-architectures --deep --strict build/MacAltTab.app
+
+      - name: Package tar.gz archive and checksum
+        run: |
+          set -euo pipefail
+          COPYFILE_DISABLE=1 tar -czf build/MacAltTab.tar.gz -C build MacAltTab.app
+          (cd build && shasum -a 256 MacAltTab.tar.gz > MacAltTab.tar.gz.sha256)
+          cat build/MacAltTab.tar.gz.sha256
+
+      - name: Publish release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" build/MacAltTab.tar.gz build/MacAltTab.tar.gz.sha256 --clobber
+          else
+            gh release create "$TAG" build/MacAltTab.tar.gz build/MacAltTab.tar.gz.sha256 \
+              --title "Mac AltTab ${TAG}" \
+              --generate-notes
+          fi

@@ -6,7 +6,9 @@ APP_NAME="MacAltTab"
 DISPLAY_NAME="Mac AltTab"
 BUNDLE_ID="com.local.MacAltTab"
 VERSION_FILE="$ROOT_DIR/VERSION"
-if [[ -f "$VERSION_FILE" ]]; then
+if [[ -n "${APP_VERSION:-}" ]]; then
+    VERSION="${APP_VERSION}"
+elif [[ -f "$VERSION_FILE" ]]; then
     VERSION="$(tr -d '[:space:]' < "$VERSION_FILE")"
 else
     VERSION="1.1.0"
@@ -24,9 +26,31 @@ RESOURCES_DIR="$CONTENTS_DIR/Resources"
 
 echo "==> Building release binary..."
 cd "$ROOT_DIR"
-swift build -c release
+mkdir -p "$BUILD_DIR"
+if [[ -n "${BUILD_ARCHS:-}" ]]; then
+    BUILT_BINS=()
+    for arch in $BUILD_ARCHS; do
+        echo "    Building arch: $arch..."
+        swift build -c release --arch "$arch"
+        ARCH_BIN="$(swift build -c release --arch "$arch" --show-bin-path)/$APP_NAME"
+        if [[ ! -f "$ARCH_BIN" ]]; then
+            echo "Error: release binary not found at $ARCH_BIN" >&2
+            exit 1
+        fi
+        BUILT_BINS+=("$ARCH_BIN")
+    done
 
-BIN_PATH="$(swift build -c release --show-bin-path)/$APP_NAME"
+    if [[ "${#BUILT_BINS[@]}" -eq 1 ]]; then
+        BIN_PATH="${BUILT_BINS[0]}"
+    else
+        BIN_PATH="$BUILD_DIR/${APP_NAME}-universal"
+        echo "    Combining architectures into universal binary..."
+        lipo -create "${BUILT_BINS[@]}" -output "$BIN_PATH"
+    fi
+else
+    swift build -c release
+    BIN_PATH="$(swift build -c release --show-bin-path)/$APP_NAME"
+fi
 if [[ ! -f "$BIN_PATH" ]]; then
     echo "Error: release binary not found at $BIN_PATH" >&2
     exit 1
@@ -37,6 +61,9 @@ rm -rf "$APP_BUNDLE"
 mkdir -p "$MACOS_DIR" "$RESOURCES_DIR"
 cp "$BIN_PATH" "$MACOS_DIR/$APP_NAME"
 chmod +x "$MACOS_DIR/$APP_NAME"
+if [[ "$BIN_PATH" == "$BUILD_DIR/${APP_NAME}-universal" ]]; then
+    rm -f "$BIN_PATH"
+fi
 
 echo "==> Generating AppIcon.icns..."
 ICONSET_DIR="$BUILD_DIR/AppIcon.iconset"
