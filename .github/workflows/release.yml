@@ -52,13 +52,13 @@ jobs:
         run: |
           set -euo pipefail
           bash scripts/build_app.sh
-          lipo build/MacAltTab.app/Contents/MacOS/MacAltTab -verify_arch arm64 x86_64
-          codesign --verify --all-architectures --deep --strict build/MacAltTab.app
+          lipo "build/Mac AltTab.app/Contents/MacOS/Mac AltTab" -verify_arch arm64 x86_64
+          codesign --verify --all-architectures --deep --strict "build/Mac AltTab.app"
 
       - name: Package tar.gz archive and checksum
         run: |
           set -euo pipefail
-          COPYFILE_DISABLE=1 tar -czf build/MacAltTab.tar.gz -C build MacAltTab.app
+          COPYFILE_DISABLE=1 tar -czf build/MacAltTab.tar.gz -C build "Mac AltTab.app"
           (cd build && shasum -a 256 MacAltTab.tar.gz > MacAltTab.tar.gz.sha256)
           cat build/MacAltTab.tar.gz.sha256
 

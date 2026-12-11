@@ -2,8 +2,8 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-APP_NAME="MacAltTab"
-DISPLAY_NAME="Mac AltTab"
+APP_NAME="Mac AltTab"
+BIN_NAME="MacAltTab"
 BUNDLE_ID="com.local.MacAltTab"
 VERSION_FILE="$ROOT_DIR/VERSION"
 if [[ -n "${APP_VERSION:-}" ]]; then
@@ -32,7 +32,7 @@ if [[ -n "${BUILD_ARCHS:-}" ]]; then
     for arch in $BUILD_ARCHS; do
         echo "    Building arch: $arch..."
         swift build -c release --arch "$arch"
-        ARCH_BIN="$(swift build -c release --arch "$arch" --show-bin-path)/$APP_NAME"
+        ARCH_BIN="$(swift build -c release --arch "$arch" --show-bin-path)/$BIN_NAME"
         if [[ ! -f "$ARCH_BIN" ]]; then
             echo "Error: release binary not found at $ARCH_BIN" >&2
             exit 1
@@ -43,13 +43,13 @@ if [[ -n "${BUILD_ARCHS:-}" ]]; then
     if [[ "${#BUILT_BINS[@]}" -eq 1 ]]; then
         BIN_PATH="${BUILT_BINS[0]}"
     else
-        BIN_PATH="$BUILD_DIR/${APP_NAME}-universal"
+        BIN_PATH="$BUILD_DIR/${BIN_NAME}-universal"
         echo "    Combining architectures into universal binary..."
         lipo -create "${BUILT_BINS[@]}" -output "$BIN_PATH"
     fi
 else
     swift build -c release
-    BIN_PATH="$(swift build -c release --show-bin-path)/$APP_NAME"
+    BIN_PATH="$(swift build -c release --show-bin-path)/$BIN_NAME"
 fi
 if [[ ! -f "$BIN_PATH" ]]; then
     echo "Error: release binary not found at $BIN_PATH" >&2
@@ -57,11 +57,11 @@ if [[ ! -f "$BIN_PATH" ]]; then
 fi
 
 echo "==> Assembling $APP_BUNDLE..."
-rm -rf "$APP_BUNDLE"
+rm -rf "$APP_BUNDLE" "$BUILD_DIR/$BIN_NAME.app"
 mkdir -p "$MACOS_DIR" "$RESOURCES_DIR"
 cp "$BIN_PATH" "$MACOS_DIR/$APP_NAME"
 chmod +x "$MACOS_DIR/$APP_NAME"
-if [[ "$BIN_PATH" == "$BUILD_DIR/${APP_NAME}-universal" ]]; then
+if [[ "$BIN_PATH" == "$BUILD_DIR/${BIN_NAME}-universal" ]]; then
     rm -f "$BIN_PATH"
 fi
 
@@ -135,7 +135,7 @@ cat > "$CONTENTS_DIR/Info.plist" <<PLIST
     <key>CFBundleDevelopmentRegion</key>
     <string>zh_CN</string>
     <key>CFBundleDisplayName</key>
-    <string>${DISPLAY_NAME}</string>
+    <string>${APP_NAME}</string>
     <key>CFBundleExecutable</key>
     <string>${APP_NAME}</string>
     <key>CFBundleIconFile</key>

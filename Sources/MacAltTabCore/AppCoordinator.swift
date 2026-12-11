@@ -154,7 +154,7 @@ public final class AppCoordinator {
         stop()
         let task = Process()
         task.executableURL = URL(fileURLWithPath: "/bin/sh")
-        task.arguments = ["-c", "sleep 0.3 && open -n \"\(bundlePath)\""]
+        task.arguments = ["-c", "sleep 0.3 && open -n \"$1\"", "--", bundlePath]
         try? task.run()
         NSApp.terminate(nil)
     }
