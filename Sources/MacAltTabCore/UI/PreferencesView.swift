@@ -98,7 +98,9 @@ public struct PreferencesView: View {
 
     public var body: some View {
         Form {
-            permissionsSection
+            if !permissions.hasAccessibility || !permissions.hasScreenRecording {
+                permissionsSection
+            }
             windowBehaviorSection
             appearanceSection
             systemSection
@@ -113,59 +115,49 @@ public struct PreferencesView: View {
 
     private var permissionsSection: some View {
         Section {
-            HStack(spacing: 12) {
-                permissionIcon(
-                    systemName: permissions.hasAccessibility ? "accessibility" : "hand.raised.slash",
-                    color: permissions.hasAccessibility ? .green : .orange
-                )
+            if !permissions.hasAccessibility {
+                HStack(spacing: 12) {
+                    permissionIcon(systemName: "hand.raised.slash", color: .orange)
 
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("辅助功能权限（必需）")
-                        .font(.headline)
-                    Text(permissions.hasAccessibility
-                         ? "已授权，可以拦截 Cmd + Tab 并逐窗口切换。"
-                         : "需要授予辅助功能权限才能拦截系统 Cmd + Tab 并枚举/切换窗口。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("辅助功能权限（必需）")
+                            .font(.headline)
+                        Text("需要授予辅助功能权限才能拦截系统 Cmd + Tab 并枚举/切换窗口。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
 
-                Spacer()
+                    Spacer()
 
-                if !permissions.hasAccessibility {
                     Button("前往授权") {
                         permissions.promptAccessibility()
                         permissions.openAccessibilitySettings()
                     }
                     .buttonStyle(.borderedProminent)
                 }
+                .padding(.vertical, 2)
             }
-            .padding(.vertical, 2)
 
-            HStack(spacing: 12) {
-                permissionIcon(
-                    systemName: permissions.hasScreenRecording ? "rectangle.badge.checkmark" : "rectangle.dashed.badge.record",
-                    color: permissions.hasScreenRecording ? .green : .secondary
-                )
+            if !permissions.hasScreenRecording {
+                HStack(spacing: 12) {
+                    permissionIcon(systemName: "rectangle.dashed.badge.record", color: .secondary)
 
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("录屏权限（可选，用于窗口缩略图）")
-                        .font(.headline)
-                    Text(permissions.hasScreenRecording
-                         ? "已授权，切换面板将显示实时窗口缩略图预览。"
-                         : "未授权时将使用应用图标与标题卡片；在系统设置授权后需重新打开本应用生效。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("录屏权限（可选，用于窗口缩略图）")
+                            .font(.headline)
+                        Text("未授权时将使用应用图标与标题卡片；在系统设置授权后需重新打开本应用生效。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
 
-                Spacer()
+                    Spacer()
 
-                if !permissions.hasScreenRecording {
                     Button("打开设置") {
                         permissions.openScreenRecordingSettings()
                     }
                 }
+                .padding(.vertical, 2)
             }
-            .padding(.vertical, 2)
         } header: {
             Text("系统权限")
         }
@@ -177,7 +169,6 @@ public struct PreferencesView: View {
             .symbolRenderingMode(.hierarchical)
             .foregroundStyle(color)
             .frame(width: 24, height: 24)
-            .contentTransition(.symbolEffect(.replace))
     }
 
     private var windowBehaviorSection: some View {
