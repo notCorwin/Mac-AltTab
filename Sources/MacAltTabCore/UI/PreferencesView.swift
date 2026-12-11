@@ -114,9 +114,10 @@ public struct PreferencesView: View {
     private var permissionsSection: some View {
         Section {
             HStack(spacing: 12) {
-                Image(systemName: permissions.hasAccessibility ? "checkmark.shield.fill" : "exclamationmark.triangle.fill")
-                    .font(.system(size: 20))
-                    .foregroundStyle(permissions.hasAccessibility ? .green : .orange)
+                permissionIcon(
+                    systemName: permissions.hasAccessibility ? "accessibility" : "hand.raised.slash",
+                    color: permissions.hasAccessibility ? .green : .orange
+                )
 
                 VStack(alignment: .leading, spacing: 2) {
                     Text("辅助功能权限（必需）")
@@ -141,9 +142,10 @@ public struct PreferencesView: View {
             .padding(.vertical, 2)
 
             HStack(spacing: 12) {
-                Image(systemName: permissions.hasScreenRecording ? "checkmark.circle.fill" : "rectangle.dashed.badge.record")
-                    .font(.system(size: 20))
-                    .foregroundStyle(permissions.hasScreenRecording ? .green : .secondary)
+                permissionIcon(
+                    systemName: permissions.hasScreenRecording ? "rectangle.badge.checkmark" : "rectangle.dashed.badge.record",
+                    color: permissions.hasScreenRecording ? .green : .secondary
+                )
 
                 VStack(alignment: .leading, spacing: 2) {
                     Text("录屏权限（可选，用于窗口缩略图）")
@@ -167,6 +169,15 @@ public struct PreferencesView: View {
         } header: {
             Text("系统权限")
         }
+    }
+
+    private func permissionIcon(systemName: String, color: Color) -> some View {
+        Image(systemName: systemName)
+            .font(.system(size: 20, weight: .regular))
+            .symbolRenderingMode(.hierarchical)
+            .foregroundStyle(color)
+            .frame(width: 24, height: 24)
+            .contentTransition(.symbolEffect(.replace))
     }
 
     private var windowBehaviorSection: some View {
