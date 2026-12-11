@@ -2,7 +2,7 @@
 
 让 macOS `⌘ + Tab` 模仿 Windows `Alt + Tab`，按 **单个窗口（而不是按应用）** 切屏。
 
-<img width="1710" height="1112" alt="screenshot" src="https://github.com/user-attachments/assets/9bc17199-b407-4fd1-8c03-c46057cba577" />
+<img width="1710" height="1112" alt="image" src="https://github.com/user-attachments/assets/d4028886-5693-480f-a968-943cfdbeb397" />
 
 ## 安装
 
