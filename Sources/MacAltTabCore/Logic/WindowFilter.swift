@@ -43,6 +43,7 @@ public enum WindowFilter {
         public let isMinimized: Bool
         public let isHidden: Bool
         public let isOnActiveSpace: Bool
+        public let isFullscreen: Bool
 
         public init(
             windowID: CGWindowID,
@@ -56,7 +57,8 @@ public enum WindowFilter {
             axSubrole: String? = "AXStandardWindow",
             isMinimized: Bool = false,
             isHidden: Bool = false,
-            isOnActiveSpace: Bool = true
+            isOnActiveSpace: Bool = true,
+            isFullscreen: Bool = false
         ) {
             self.windowID = windowID
             self.pid = pid
@@ -70,6 +72,7 @@ public enum WindowFilter {
             self.isMinimized = isMinimized
             self.isHidden = isHidden
             self.isOnActiveSpace = isOnActiveSpace
+            self.isFullscreen = isFullscreen
         }
     }
 
@@ -77,6 +80,8 @@ public enum WindowFilter {
         _ candidate: Candidate,
         excludedWindowIDs: Set<CGWindowID> = [],
         includeMinimized: Bool = true,
+        includeHidden: Bool = false,
+        includeFullscreen: Bool = true,
         includeAllSpaces: Bool = true
     ) -> Bool {
         guard candidate.windowID != kCGNullWindowID else { return false }
@@ -99,7 +104,19 @@ public enum WindowFilter {
             return false
         }
 
-        if !candidate.isOnActiveSpace && !candidate.isMinimized && !candidate.isHidden && !includeAllSpaces {
+        if candidate.isHidden && !includeHidden {
+            return false
+        }
+
+        if candidate.isFullscreen && !includeFullscreen {
+            return false
+        }
+
+        if !candidate.isOnActiveSpace
+            && !candidate.isMinimized
+            && !candidate.isHidden
+            && !candidate.isFullscreen
+            && !includeAllSpaces {
             return false
         }
 

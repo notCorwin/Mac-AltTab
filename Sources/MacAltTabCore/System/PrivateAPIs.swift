@@ -62,27 +62,52 @@ public enum PrivateAPIs {
         case unavailable
     }
 
-    /// Snapshot of window membership across active and all macOS Spaces fetched in O(1) SkyLight IPCs.
+    /// Snapshot of window membership across active, regular, fullscreen, and all macOS Spaces fetched in O(1) SkyLight IPCs.
     public struct SpaceWindowMembership: Sendable {
         public let activeSpaceIDs: Set<UInt64>
         public let activeSpaceWindowIDs: Set<CGWindowID>
         public let allSpaceWindowIDs: Set<CGWindowID>
+        public let fullscreenSpaceIDs: Set<UInt64>
+        public let regularSpaceIDs: Set<UInt64>
+        public let fullscreenSpaceWindowIDs: Set<CGWindowID>
+        public let regularSpaceWindowIDs: Set<CGWindowID>
         public let isBatchAvailable: Bool
 
         public init(
             activeSpaceIDs: Set<UInt64>,
             activeSpaceWindowIDs: Set<CGWindowID>,
             allSpaceWindowIDs: Set<CGWindowID>,
+            fullscreenSpaceIDs: Set<UInt64> = [],
+            regularSpaceIDs: Set<UInt64> = [],
+            fullscreenSpaceWindowIDs: Set<CGWindowID> = [],
+            regularSpaceWindowIDs: Set<CGWindowID> = [],
             isBatchAvailable: Bool
         ) {
             self.activeSpaceIDs = activeSpaceIDs
             self.activeSpaceWindowIDs = activeSpaceWindowIDs
             self.allSpaceWindowIDs = allSpaceWindowIDs
+            self.fullscreenSpaceIDs = fullscreenSpaceIDs
+            self.regularSpaceIDs = regularSpaceIDs
+            self.fullscreenSpaceWindowIDs = fullscreenSpaceWindowIDs
+            self.regularSpaceWindowIDs = regularSpaceWindowIDs
             self.isBatchAvailable = isBatchAvailable
         }
 
-        fileprivate static func unavailable(activeSpaceIDs: Set<UInt64> = []) -> Self {
-            Self(activeSpaceIDs: activeSpaceIDs, activeSpaceWindowIDs: [], allSpaceWindowIDs: [], isBatchAvailable: false)
+        fileprivate static func unavailable(
+            activeSpaceIDs: Set<UInt64> = [],
+            fullscreenSpaceIDs: Set<UInt64> = [],
+            regularSpaceIDs: Set<UInt64> = []
+        ) -> Self {
+            Self(
+                activeSpaceIDs: activeSpaceIDs,
+                activeSpaceWindowIDs: [],
+                allSpaceWindowIDs: [],
+                fullscreenSpaceIDs: fullscreenSpaceIDs,
+                regularSpaceIDs: regularSpaceIDs,
+                fullscreenSpaceWindowIDs: [],
+                regularSpaceWindowIDs: [],
+                isBatchAvailable: false
+            )
         }
 
         public func belongsToAnySpace(_ windowID: CGWindowID) -> Bool {
@@ -93,6 +118,16 @@ public enum PrivateAPIs {
             if isBatchAvailable { return activeSpaceWindowIDs.contains(windowID) }
             guard !activeSpaceIDs.isEmpty else { return false }
             return !PrivateAPIs.spaceIDs(for: windowID).isDisjoint(with: activeSpaceIDs)
+        }
+
+        /// Returns whether the window belongs exclusively to a macOS fullscreen Space (`type == 4`).
+        public func isInFullscreenSpace(_ windowID: CGWindowID) -> Bool {
+            if isBatchAvailable {
+                return fullscreenSpaceWindowIDs.contains(windowID) && !regularSpaceWindowIDs.contains(windowID)
+            }
+            guard !fullscreenSpaceIDs.isEmpty else { return false }
+            let spaces = PrivateAPIs.spaceIDs(for: windowID)
+            return !spaces.isDisjoint(with: fullscreenSpaceIDs) && spaces.isDisjoint(with: regularSpaceIDs)
         }
     }
 
@@ -190,29 +225,46 @@ public enum PrivateAPIs {
         }
 
         var activeIDs = Set<UInt64>()
-        var allIDs = Set<UInt64>()
+        var fullscreenIDs = Set<UInt64>()
+        var regularIDs = Set<UInt64>()
         var activeNumbers: [NSNumber] = []
-        var allNumbers: [NSNumber] = []
+        var fullscreenNumbers: [NSNumber] = []
+        var regularNumbers: [NSNumber] = []
 
-        func record(_ num: NSNumber, isActive: Bool) {
-            let raw = num.uint64Value
-            if isActive, activeIDs.insert(raw).inserted { activeNumbers.append(num) }
-            if allIDs.insert(raw).inserted { allNumbers.append(num) }
-        }
-
-        for display in displays {
-            if let current = display["Current Space"] as? [String: Any], let idNum = current["id64"] as? NSNumber {
-                record(idNum, isActive: true)
+        func record(_ space: [String: Any], isActive: Bool) {
+            guard let idNum = space["id64"] as? NSNumber else { return }
+            let raw = idNum.uint64Value
+            if isActive, activeIDs.insert(raw).inserted {
+                activeNumbers.append(idNum)
             }
-            for sp in (display["Spaces"] as? [[String: Any]]) ?? [] {
-                if let idNum = sp["id64"] as? NSNumber {
-                    record(idNum, isActive: false)
+            if !fullscreenIDs.contains(raw) && !regularIDs.contains(raw) {
+                // kCGSSpaceFullscreen == 4; regular desktop spaces have type 0
+                if (space["type"] as? NSNumber)?.intValue == 4 {
+                    fullscreenIDs.insert(raw)
+                    fullscreenNumbers.append(idNum)
+                } else {
+                    regularIDs.insert(raw)
+                    regularNumbers.append(idNum)
                 }
             }
         }
 
-        guard let copyWindows = _slsCopyWindowsWithOptionsAndTags, !allNumbers.isEmpty else {
-            return .unavailable(activeSpaceIDs: activeIDs)
+        for display in displays {
+            for sp in (display["Spaces"] as? [[String: Any]]) ?? [] {
+                record(sp, isActive: false)
+            }
+            if let current = display["Current Space"] as? [String: Any] {
+                record(current, isActive: true)
+            }
+        }
+
+        guard let copyWindows = _slsCopyWindowsWithOptionsAndTags,
+              (!fullscreenNumbers.isEmpty || !regularNumbers.isEmpty) else {
+            return .unavailable(
+                activeSpaceIDs: activeIDs,
+                fullscreenSpaceIDs: fullscreenIDs,
+                regularSpaceIDs: regularIDs
+            )
         }
 
         func fetchWindowSet(for spaceNumbers: [NSNumber]) -> Set<CGWindowID>? {
@@ -227,23 +279,53 @@ public enum PrivateAPIs {
         }
 
         guard let activeWinSet = fetchWindowSet(for: activeNumbers) else {
-            return .unavailable(activeSpaceIDs: activeIDs)
+            return .unavailable(
+                activeSpaceIDs: activeIDs,
+                fullscreenSpaceIDs: fullscreenIDs,
+                regularSpaceIDs: regularIDs
+            )
         }
 
-        // Fast path for single-Space desktops: avoid a redundant second WindowServer IPC.
-        let allWinSet: Set<CGWindowID>
-        if allIDs == activeIDs {
-            allWinSet = activeWinSet
-        } else if let fetchedAll = fetchWindowSet(for: allNumbers) {
-            allWinSet = fetchedAll
+        let fullscreenWinSet: Set<CGWindowID>
+        if fullscreenIDs.isEmpty {
+            fullscreenWinSet = []
+        } else if fullscreenIDs == activeIDs {
+            fullscreenWinSet = activeWinSet
+        } else if let fetched = fetchWindowSet(for: fullscreenNumbers) {
+            fullscreenWinSet = fetched
         } else {
-            return .unavailable(activeSpaceIDs: activeIDs)
+            return .unavailable(
+                activeSpaceIDs: activeIDs,
+                fullscreenSpaceIDs: fullscreenIDs,
+                regularSpaceIDs: regularIDs
+            )
         }
+
+        let regularWinSet: Set<CGWindowID>
+        if regularIDs.isEmpty {
+            regularWinSet = []
+        } else if regularIDs == activeIDs {
+            regularWinSet = activeWinSet
+        } else if let fetched = fetchWindowSet(for: regularNumbers) {
+            regularWinSet = fetched
+        } else {
+            return .unavailable(
+                activeSpaceIDs: activeIDs,
+                fullscreenSpaceIDs: fullscreenIDs,
+                regularSpaceIDs: regularIDs
+            )
+        }
+
+        let allWinSet = activeWinSet.union(regularWinSet).union(fullscreenWinSet)
 
         return SpaceWindowMembership(
             activeSpaceIDs: activeIDs,
             activeSpaceWindowIDs: activeWinSet,
             allSpaceWindowIDs: allWinSet,
+            fullscreenSpaceIDs: fullscreenIDs,
+            regularSpaceIDs: regularIDs,
+            fullscreenSpaceWindowIDs: fullscreenWinSet,
+            regularSpaceWindowIDs: regularWinSet,
             isBatchAvailable: true
         )
     }

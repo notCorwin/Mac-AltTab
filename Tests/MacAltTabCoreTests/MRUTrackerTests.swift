@@ -38,18 +38,15 @@ struct MRUTrackerTests {
         #expect(sorted.map(\.id) == [3, 2, 1])
     }
 
-    @Test("Places minimized and hidden windows at the end when minimizedAtEnd is true")
-    func minimizedAtEnd() {
+    @Test("Preserves pure MRU order for minimized and hidden windows")
+    func preservesPureMRUForMinimizedAndHidden() {
         let tracker = MRUTracker(initialOrder: [10, 20, 30])
         let w1 = makeWindow(id: 10, minimized: true)
         let w2 = makeWindow(id: 20, minimized: false)
         let w3 = makeWindow(id: 30, hidden: true)
 
-        let sorted = tracker.sort(windows: [w1, w2, w3], minimizedAtEnd: true)
-        #expect(sorted.map(\.id) == [20, 10, 30])
-
-        let strictMRU = tracker.sort(windows: [w1, w2, w3], minimizedAtEnd: false)
-        #expect(strictMRU.map(\.id) == [10, 20, 30])
+        let sorted = tracker.sort(windows: [w1, w2, w3])
+        #expect(sorted.map(\.id) == [10, 20, 30])
     }
 
     @Test("Prunes closed windows and appends newly discovered windows in fallback order")

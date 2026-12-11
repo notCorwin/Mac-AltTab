@@ -100,12 +100,13 @@ public final class AppCoordinator {
             let startedAtNs = DispatchTime.now().uptimeNanoseconds
             let initial = await self.discovery.discoverAsync(
                 includeMinimized: self.preferences.includeMinimized,
+                includeHidden: self.preferences.includeHidden,
+                includeFullscreen: self.preferences.includeFullscreen,
                 includeAllSpaces: self.preferences.includeAllSpaces
             )
             self.recordSnapshot(initial, capturedAtNs: startedAtNs, updateCached: true)
             let seeded = self.mruTracker.sort(
                 windows: initial.windows,
-                minimizedAtEnd: self.preferences.minimizedAtEnd,
                 activeWindowID: initial.activeWindowID
             )
             self.warmIconsAsync(for: Array(Set(seeded.map(\.pid))))
@@ -216,11 +217,17 @@ public final class AppCoordinator {
             .sink { [weak self] _ in self?.thumbnailProvider.resetCaptureBlocked() }
             .store(in: &cancellables)
 
-        Publishers.Merge(
-            preferences.$includeMinimized.dropFirst().map { _ in () },
-            preferences.$includeAllSpaces.dropFirst().map { _ in () }
-        )
-        .sink { [weak self] in self?.scheduleBackgroundDiscoveryRefresh(delayMs: 50) }
+        Publishers.MergeMany([
+            preferences.$includeAllSpaces.dropFirst().map { _ in () }.eraseToAnyPublisher(),
+            preferences.$includeFullscreen.dropFirst().map { _ in () }.eraseToAnyPublisher(),
+            preferences.$includeMinimized.dropFirst().map { _ in () }.eraseToAnyPublisher(),
+            preferences.$includeHidden.dropFirst().map { _ in () }.eraseToAnyPublisher()
+        ])
+        .sink { [weak self] in
+            guard let self else { return }
+            self.preReconcileState.markDirty()
+            self.scheduleBackgroundDiscoveryRefresh(delayMs: 50)
+        }
         .store(in: &cancellables)
     }
 
@@ -266,13 +273,19 @@ public final class AppCoordinator {
         preReconcileTask?.cancel()
         let cached = cachedSnapshot ?? preReconcileState.snapshot
         let includeMinimized = preferences.includeMinimized
+        let includeHidden = preferences.includeHidden
+        let includeFullscreen = preferences.includeFullscreen
         let includeAllSpaces = preferences.includeAllSpaces
         let mruHead = mruTracker.snapshot.first
         preReconcileTask = Task { [weak self] in
             guard let self else { return }
             let reconciled = await self.discovery.fastReconcileAsync(
-                cached: cached, includeMinimized: includeMinimized,
-                includeAllSpaces: includeAllSpaces, mruHeadWindowID: mruHead
+                cached: cached,
+                includeMinimized: includeMinimized,
+                includeHidden: includeHidden,
+                includeFullscreen: includeFullscreen,
+                includeAllSpaces: includeAllSpaces,
+                mruHeadWindowID: mruHead
             )
             guard !Task.isCancelled, !self.session.isActive else { return }
             self.recordSnapshot(reconciled, capturedAtNs: now, updateCached: false)
@@ -293,6 +306,8 @@ public final class AppCoordinator {
                 let reconciled = await self.discovery.fastReconcileAsync(
                     cached: cached,
                     includeMinimized: self.preferences.includeMinimized,
+                    includeHidden: self.preferences.includeHidden,
+                    includeFullscreen: self.preferences.includeFullscreen,
                     includeAllSpaces: self.preferences.includeAllSpaces,
                     mruHeadWindowID: self.mruTracker.snapshot.first
                 )
@@ -305,13 +320,18 @@ public final class AppCoordinator {
     private func scheduleBackgroundDiscoveryRefresh(delayMs: Int) {
         backgroundDiscoveryTask?.cancel()
         let includeMinimized = preferences.includeMinimized
+        let includeHidden = preferences.includeHidden
+        let includeFullscreen = preferences.includeFullscreen
         let includeAllSpaces = preferences.includeAllSpaces
         backgroundDiscoveryTask = Task { [weak self] in
             if delayMs > 0 { try? await Task.sleep(for: .milliseconds(delayMs)) }
             guard !Task.isCancelled, let self, !self.session.isActive else { return }
             let startedAtNs = DispatchTime.now().uptimeNanoseconds
             let snapshot = await self.discovery.discoverAsync(
-                includeMinimized: includeMinimized, includeAllSpaces: includeAllSpaces
+                includeMinimized: includeMinimized,
+                includeHidden: includeHidden,
+                includeFullscreen: includeFullscreen,
+                includeAllSpaces: includeAllSpaces
             )
             guard !Task.isCancelled else { return }
             self.recordSnapshot(snapshot, capturedAtNs: startedAtNs, updateCached: true)
@@ -345,6 +365,8 @@ public final class AppCoordinator {
             fast = discovery.fastReconcile(
                 cached: cachedSnapshot,
                 includeMinimized: preferences.includeMinimized,
+                includeHidden: preferences.includeHidden,
+                includeFullscreen: preferences.includeFullscreen,
                 includeAllSpaces: preferences.includeAllSpaces,
                 mruHeadWindowID: mruTracker.snapshot.first
             )
@@ -356,7 +378,6 @@ public final class AppCoordinator {
 
         let ordered = mruTracker.sort(
             windows: fast.windows,
-            minimizedAtEnd: preferences.minimizedAtEnd,
             activeWindowID: trustedActiveWindowID
         )
         guard !ordered.isEmpty else {
@@ -379,6 +400,8 @@ public final class AppCoordinator {
         )
         let targetThumbSize = preferences.cardSize.thumbnailPixelSize
         let includeMinimized = preferences.includeMinimized
+        let includeHidden = preferences.includeHidden
+        let includeFullscreen = preferences.includeFullscreen
         let includeAllSpaces = preferences.includeAllSpaces
 
         let startDeferredAXDiscovery: @MainActor () -> Void = { [weak self] in
@@ -387,7 +410,10 @@ public final class AppCoordinator {
             self.activeSessionDiscoveryTask = Task { [weak self] in
                 guard let self else { return }
                 let refreshed = await self.discovery.discoverAsync(
-                    includeMinimized: includeMinimized, includeAllSpaces: includeAllSpaces
+                    includeMinimized: includeMinimized,
+                    includeHidden: includeHidden,
+                    includeFullscreen: includeFullscreen,
+                    includeAllSpaces: includeAllSpaces
                 )
                 guard !Task.isCancelled else { return }
                 self.reconcileActiveSession(with: refreshed)
@@ -430,8 +456,12 @@ public final class AppCoordinator {
             activeSessionFastReconcileTask = Task { [weak self] in
                 guard let self else { return }
                 let liveFast = await self.discovery.fastReconcileAsync(
-                    cached: baseCached, includeMinimized: includeMinimized,
-                    includeAllSpaces: includeAllSpaces, mruHeadWindowID: mruHead
+                    cached: baseCached,
+                    includeMinimized: includeMinimized,
+                    includeHidden: includeHidden,
+                    includeFullscreen: includeFullscreen,
+                    includeAllSpaces: includeAllSpaces,
+                    mruHeadWindowID: mruHead
                 )
                 guard !Task.isCancelled else { return }
                 self.preReconcileState.store(liveFast, capturedAtNs: startedAtNs)
@@ -451,7 +481,7 @@ public final class AppCoordinator {
 
         cachedAXElements = refreshed.axElements
         let ordered = mruTracker.sort(
-            windows: refreshed.windows, minimizedAtEnd: preferences.minimizedAtEnd, activeWindowID: nil
+            windows: refreshed.windows, activeWindowID: nil
         )
         guard !ordered.isEmpty else { cancelSession(); return }
 
@@ -573,8 +603,22 @@ public final class AppCoordinator {
 
     private func hideSelectedApp() {
         guard let target = session.selectedWindow, focusController.hideApp(pid: target.pid) else { return }
-        for wid in session.windows.filter({ $0.pid == target.pid }).map(\.id) {
-            removeWindowFromActiveSession(id: wid)
+        if !preferences.includeHidden {
+            for wid in session.windows.filter({ $0.pid == target.pid }).map(\.id) {
+                removeWindowFromActiveSession(id: wid)
+            }
+        } else {
+            for idx in viewModel.items.indices where viewModel.items[idx].info.pid == target.pid {
+                let old = viewModel.items[idx].info
+                let updated = WindowInfo(
+                    id: old.id, pid: old.pid, appName: old.appName, bundleIdentifier: old.bundleIdentifier,
+                    title: old.title, frame: old.frame, isMinimized: old.isMinimized, isHidden: true,
+                    isOnActiveSpace: false, isFullscreen: old.isFullscreen
+                )
+                viewModel.items[idx] = SwitcherWindowItem(
+                    info: updated, appIcon: viewModel.items[idx].appIcon, thumbnail: viewModel.items[idx].thumbnail
+                )
+            }
         }
     }
 

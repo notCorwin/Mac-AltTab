@@ -68,22 +68,61 @@ struct WindowFilterTests {
         #expect(!WindowFilter.shouldInclude(sheetSubrole))
     }
 
-    @Test("Respects includeMinimized and includeAllSpaces flags")
+    @Test("Respects includeAllSpaces, includeFullscreen, includeMinimized, and includeHidden flags")
     func respectsFeatureToggles() {
         let minimized = WindowFilter.Candidate(
             windowID: 6, pid: 500, ownerBundleID: "com.apple.Notes",
             isRegularApp: true, layer: 0, bounds: .zero, isMinimized: true, isOnActiveSpace: false
         )
-        #expect(WindowFilter.shouldInclude(minimized, includeMinimized: true))
-        #expect(!WindowFilter.shouldInclude(minimized, includeMinimized: false))
+        #expect(WindowFilter.shouldInclude(minimized, includeMinimized: true, includeAllSpaces: false))
+        #expect(!WindowFilter.shouldInclude(minimized, includeMinimized: false, includeAllSpaces: true))
 
-        let offSpace = WindowFilter.Candidate(
+        let hidden = WindowFilter.Candidate(
             windowID: 7, pid: 500, ownerBundleID: "com.apple.Notes",
             isRegularApp: true, layer: 0, bounds: CGRect(x: 0, y: 0, width: 900, height: 600),
-            isMinimized: false, isOnActiveSpace: false
+            isMinimized: false, isHidden: true, isOnActiveSpace: false
         )
-        #expect(WindowFilter.shouldInclude(offSpace, includeAllSpaces: true))
-        #expect(!WindowFilter.shouldInclude(offSpace, includeAllSpaces: false))
+        #expect(!WindowFilter.shouldInclude(hidden))
+        #expect(WindowFilter.shouldInclude(hidden, includeHidden: true, includeAllSpaces: false))
+        #expect(!WindowFilter.shouldInclude(hidden, includeHidden: false, includeAllSpaces: true))
+
+        let offSpaceRegular = WindowFilter.Candidate(
+            windowID: 8, pid: 500, ownerBundleID: "com.apple.Notes",
+            isRegularApp: true, layer: 0, bounds: CGRect(x: 0, y: 0, width: 900, height: 600),
+            isMinimized: false, isOnActiveSpace: false, isFullscreen: false
+        )
+        #expect(WindowFilter.shouldInclude(offSpaceRegular, includeFullscreen: false, includeAllSpaces: true))
+        #expect(!WindowFilter.shouldInclude(offSpaceRegular, includeFullscreen: true, includeAllSpaces: false))
+
+        let offSpaceFullscreen = WindowFilter.Candidate(
+            windowID: 9, pid: 500, ownerBundleID: "com.apple.Safari",
+            isRegularApp: true, layer: 0, bounds: CGRect(x: 0, y: 43, width: 1710, height: 1069),
+            isMinimized: false, isOnActiveSpace: false, isFullscreen: true
+        )
+        #expect(WindowFilter.shouldInclude(offSpaceFullscreen, includeFullscreen: true, includeAllSpaces: false))
+        #expect(!WindowFilter.shouldInclude(offSpaceFullscreen, includeFullscreen: false, includeAllSpaces: true))
+
+        let activeSpaceFullscreen = WindowFilter.Candidate(
+            windowID: 10, pid: 500, ownerBundleID: "com.apple.Safari",
+            isRegularApp: true, layer: 0, bounds: CGRect(x: 0, y: 43, width: 1710, height: 1069),
+            isMinimized: false, isOnActiveSpace: true, isFullscreen: true
+        )
+        #expect(WindowFilter.shouldInclude(activeSpaceFullscreen, includeFullscreen: true, includeAllSpaces: false))
+        #expect(!WindowFilter.shouldInclude(activeSpaceFullscreen, includeFullscreen: false, includeAllSpaces: true))
+    }
+
+    @Test("AppPreferences uses expected window scope defaults")
+    @MainActor
+    func preferencesDefaultScopeValues() {
+        let suiteName = "MacAltTab.Tests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let prefs = AppPreferences(defaults: defaults)
+        #expect(prefs.includeAllSpaces == true)
+        #expect(prefs.includeFullscreen == true)
+        #expect(prefs.includeMinimized == true)
+        #expect(prefs.includeHidden == false)
     }
 
     @Test("Identifies switchable in-process standard NSWindows while rejecting HUD panels and floating chrome")

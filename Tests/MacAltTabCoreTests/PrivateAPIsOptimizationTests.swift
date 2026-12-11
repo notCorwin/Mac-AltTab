@@ -5,22 +5,34 @@ import Testing
 
 @Suite("PrivateAPIsOptimizations")
 struct PrivateAPIsOptimizationTests {
-    @Test("SpaceWindowMembership answers active and all-space membership in O(1) when batch is available")
+    @Test("SpaceWindowMembership answers active, fullscreen, and all-space membership in O(1) when batch is available")
     func spaceWindowMembershipBatchLookup() {
         let membership = PrivateAPIs.SpaceWindowMembership(
             activeSpaceIDs: [1],
             activeSpaceWindowIDs: [100, 101],
-            allSpaceWindowIDs: [100, 101, 200],
+            allSpaceWindowIDs: [100, 101, 200, 300],
+            fullscreenSpaceIDs: [2],
+            regularSpaceIDs: [1, 3],
+            fullscreenSpaceWindowIDs: [101, 300],
+            regularSpaceWindowIDs: [100, 101, 200],
             isBatchAvailable: true
         )
 
         #expect(membership.belongsToAnySpace(100))
         #expect(membership.belongsToAnySpace(200))
+        #expect(membership.belongsToAnySpace(300))
         #expect(!membership.belongsToAnySpace(999))
 
         #expect(membership.isOnActiveSpace(100))
         #expect(!membership.isOnActiveSpace(200))
+        #expect(!membership.isOnActiveSpace(300))
         #expect(!membership.isOnActiveSpace(999))
+
+        // 300 lives exclusively in fullscreen Space 2; 101 is shared across regular & fullscreen (e.g. auxiliary HUD)
+        #expect(membership.isInFullscreenSpace(300))
+        #expect(!membership.isInFullscreenSpace(100))
+        #expect(!membership.isInFullscreenSpace(101))
+        #expect(!membership.isInFullscreenSpace(200))
     }
 
     @Test("Live batch spaceWindowMembership matches per-window CGSCopySpacesForWindows without missing windows")

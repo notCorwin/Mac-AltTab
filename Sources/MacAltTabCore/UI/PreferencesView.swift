@@ -182,11 +182,10 @@ public struct PreferencesView: View {
 
     private var windowBehaviorSection: some View {
         Section {
-            Toggle("包含所有桌面空间（Spaces）与全屏窗口", isOn: $preferences.includeAllSpaces)
-            Toggle("包含已最小化的窗口", isOn: $preferences.includeMinimized)
-            if preferences.includeMinimized {
-                Toggle("将已最小化 / 隐藏的窗口排在列表末尾", isOn: $preferences.minimizedAtEnd)
-            }
+            Toggle("包含所有桌面空间", isOn: $preferences.includeAllSpaces)
+            Toggle("包含全屏窗口", isOn: $preferences.includeFullscreen)
+            Toggle("包含最小化的窗口", isOn: $preferences.includeMinimized)
+            Toggle("包含隐藏的窗口", isOn: $preferences.includeHidden)
         } header: {
             Text("窗口列表范围")
         }
@@ -247,10 +246,6 @@ public struct PreferencesView: View {
             }
         } header: {
             Text("系统集成")
-        } footer: {
-            Text("Mac AltTab 在后台静默运行，不在顶部菜单栏或程序坞常驻。如需调整设置、重启或退出，再次打开应用即可呼出本窗口。")
-                .font(.caption)
-                .foregroundStyle(.secondary)
         }
     }
 

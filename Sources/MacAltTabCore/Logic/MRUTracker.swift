@@ -43,7 +43,6 @@ public final class MRUTracker: @unchecked Sendable {
     /// and are appended to the tracker so future cycles stay stable.
     public func sort(
         windows: [WindowInfo],
-        minimizedAtEnd: Bool = true,
         activeWindowID: CGWindowID? = nil
     ) -> [WindowInfo] {
         lock.lock()
@@ -70,13 +69,6 @@ public final class MRUTracker: @unchecked Sendable {
         }
 
         return windows.sorted { lhs, rhs in
-            if minimizedAtEnd {
-                let lhsDeprioritized = lhs.isMinimized || lhs.isHidden
-                let rhsDeprioritized = rhs.isMinimized || rhs.isHidden
-                if lhsDeprioritized != rhsDeprioritized {
-                    return !lhsDeprioritized
-                }
-            }
             let lhsRank = rankByID[lhs.id] ?? Int.max
             let rhsRank = rankByID[rhs.id] ?? Int.max
             return lhsRank < rhsRank

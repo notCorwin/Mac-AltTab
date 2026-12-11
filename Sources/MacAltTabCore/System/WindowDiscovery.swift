@@ -112,6 +112,8 @@ public final class WindowDiscovery: @unchecked Sendable {
     public func fastReconcile(
         cached: DiscoveredWindows?,
         includeMinimized: Bool = true,
+        includeHidden: Bool = false,
+        includeFullscreen: Bool = true,
         includeAllSpaces: Bool = true,
         mruHeadWindowID: CGWindowID? = nil
     ) -> DiscoveredWindows {
@@ -119,6 +121,8 @@ public final class WindowDiscovery: @unchecked Sendable {
             cached: cached,
             env: captureEnvironment(),
             includeMinimized: includeMinimized,
+            includeHidden: includeHidden,
+            includeFullscreen: includeFullscreen,
             includeAllSpaces: includeAllSpaces,
             mruHeadWindowID: mruHeadWindowID
         )
@@ -129,6 +133,8 @@ public final class WindowDiscovery: @unchecked Sendable {
     public func fastReconcileAsync(
         cached: DiscoveredWindows?,
         includeMinimized: Bool = true,
+        includeHidden: Bool = false,
+        includeFullscreen: Bool = true,
         includeAllSpaces: Bool = true,
         mruHeadWindowID: CGWindowID? = nil
     ) async -> DiscoveredWindows {
@@ -138,6 +144,8 @@ public final class WindowDiscovery: @unchecked Sendable {
                 cached: cached,
                 env: env,
                 includeMinimized: includeMinimized,
+                includeHidden: includeHidden,
+                includeFullscreen: includeFullscreen,
                 includeAllSpaces: includeAllSpaces,
                 mruHeadWindowID: mruHeadWindowID
             )
@@ -148,6 +156,8 @@ public final class WindowDiscovery: @unchecked Sendable {
     @MainActor
     public func discoverAsync(
         includeMinimized: Bool = true,
+        includeHidden: Bool = false,
+        includeFullscreen: Bool = true,
         includeAllSpaces: Bool = true
     ) async -> DiscoveredWindows {
         let env = captureEnvironment()
@@ -155,6 +165,8 @@ public final class WindowDiscovery: @unchecked Sendable {
             self.performFullDiscover(
                 env: env,
                 includeMinimized: includeMinimized,
+                includeHidden: includeHidden,
+                includeFullscreen: includeFullscreen,
                 includeAllSpaces: includeAllSpaces
             )
         }.value
@@ -379,6 +391,8 @@ public final class WindowDiscovery: @unchecked Sendable {
         screenSizes: [CGSize],
         spaceMembership: PrivateAPIs.SpaceWindowMembership?,
         includeMinimized: Bool,
+        includeHidden: Bool,
+        includeFullscreen: Bool,
         includeAllSpaces: Bool,
         windowByID: inout [CGWindowID: WindowInfo],
         zOrderByID: inout [CGWindowID: Int],
@@ -389,6 +403,7 @@ public final class WindowDiscovery: @unchecked Sendable {
             let isOnScreen = onScreenIDs.contains(selfWin.wid)
             let isMinimized = selfWin.isMiniaturized && !isOnScreen
             if isMinimized && !includeMinimized { continue }
+            if selfWin.isHidden && !includeHidden { continue }
 
             let onActiveSpace: Bool
             if isOnScreen {
@@ -405,6 +420,8 @@ public final class WindowDiscovery: @unchecked Sendable {
             let bounds = (!isStageManagerStrip && (cg?.bounds.width ?? 0) > 1 && (cg?.bounds.height ?? 0) > 1)
                 ? (cg?.bounds ?? selfWin.frame)
                 : selfWin.frame
+            let isFullscreen = selfWin.isFullscreen
+                || (spaceMembership?.isInFullscreenSpace(selfWin.wid) ?? Self.isFullscreenBounds(bounds, screenSizes: screenSizes))
 
             let candidate = WindowFilter.Candidate(
                 windowID: selfWin.wid,
@@ -418,9 +435,16 @@ public final class WindowDiscovery: @unchecked Sendable {
                 axSubrole: "AXStandardWindow",
                 isMinimized: isMinimized,
                 isHidden: selfWin.isHidden,
-                isOnActiveSpace: onActiveSpace
+                isOnActiveSpace: onActiveSpace,
+                isFullscreen: isFullscreen
             )
-            guard WindowFilter.shouldInclude(candidate, includeMinimized: includeMinimized, includeAllSpaces: includeAllSpaces) else {
+            guard WindowFilter.shouldInclude(
+                candidate,
+                includeMinimized: includeMinimized,
+                includeHidden: includeHidden,
+                includeFullscreen: includeFullscreen,
+                includeAllSpaces: includeAllSpaces
+            ) else {
                 continue
             }
 
@@ -435,7 +459,7 @@ public final class WindowDiscovery: @unchecked Sendable {
                 isMinimized: isMinimized,
                 isHidden: selfWin.isHidden,
                 isOnActiveSpace: onActiveSpace,
-                isFullscreen: selfWin.isFullscreen || Self.isFullscreenBounds(bounds, screenSizes: screenSizes)
+                isFullscreen: isFullscreen
             )
             zOrderByID[selfWin.wid] = cg?.zOrder ?? Int.max
         }
@@ -451,6 +475,8 @@ public final class WindowDiscovery: @unchecked Sendable {
         screenSizes: [CGSize],
         spaceMembership: PrivateAPIs.SpaceWindowMembership?,
         includeMinimized: Bool,
+        includeHidden: Bool,
+        includeFullscreen: Bool,
         includeAllSpaces: Bool,
         skipIDs: Set<CGWindowID>,
         rejectActiveSpaceWithAX: Bool,
@@ -478,6 +504,8 @@ public final class WindowDiscovery: @unchecked Sendable {
                 continue
             }
 
+            if app.isHidden && !includeHidden { continue }
+
             var onActiveSpace = isOnScreen
             if !isOnScreen {
                 if let spaceMembership {
@@ -498,6 +526,9 @@ public final class WindowDiscovery: @unchecked Sendable {
                 continue
             }
 
+            let isFullscreen = spaceMembership?.isInFullscreenSpace(cg.wid)
+                ?? Self.isFullscreenBounds(cg.bounds, screenSizes: screenSizes)
+
             let candidate = WindowFilter.Candidate(
                 windowID: cg.wid,
                 pid: cg.pid,
@@ -510,9 +541,16 @@ public final class WindowDiscovery: @unchecked Sendable {
                 axSubrole: nil,
                 isMinimized: false,
                 isHidden: app.isHidden,
-                isOnActiveSpace: onActiveSpace
+                isOnActiveSpace: onActiveSpace,
+                isFullscreen: isFullscreen
             )
-            guard WindowFilter.shouldInclude(candidate, includeMinimized: includeMinimized, includeAllSpaces: includeAllSpaces) else {
+            guard WindowFilter.shouldInclude(
+                candidate,
+                includeMinimized: includeMinimized,
+                includeHidden: includeHidden,
+                includeFullscreen: includeFullscreen,
+                includeAllSpaces: includeAllSpaces
+            ) else {
                 continue
             }
 
@@ -530,7 +568,7 @@ public final class WindowDiscovery: @unchecked Sendable {
                 isMinimized: false,
                 isHidden: app.isHidden,
                 isOnActiveSpace: onActiveSpace,
-                isFullscreen: Self.isFullscreenBounds(cg.bounds, screenSizes: screenSizes)
+                isFullscreen: isFullscreen
             )
             zOrderByID[cg.wid] = cg.zOrder
         }
@@ -555,6 +593,8 @@ public final class WindowDiscovery: @unchecked Sendable {
         cached: DiscoveredWindows?,
         env: DiscoveryEnv,
         includeMinimized: Bool,
+        includeHidden: Bool,
+        includeFullscreen: Bool,
         includeAllSpaces: Bool,
         mruHeadWindowID: CGWindowID?
     ) -> DiscoveredWindows {
@@ -571,7 +611,9 @@ public final class WindowDiscovery: @unchecked Sendable {
         mergeSelfWindows(
             env.selfWindows, cgByID: cgByID, onScreenIDs: onScreenIDs,
             stageManagerStripRects: stageManagerStripRects, screenSizes: env.screenSizes,
-            spaceMembership: spaceMembership, includeMinimized: includeMinimized, includeAllSpaces: includeAllSpaces,
+            spaceMembership: spaceMembership,
+            includeMinimized: includeMinimized, includeHidden: includeHidden,
+            includeFullscreen: includeFullscreen, includeAllSpaces: includeAllSpaces,
             windowByID: &windowByID, zOrderByID: &zOrderByID, stageManagerOffStageIDs: &stageManagerOffStageIDs
         )
 
@@ -583,6 +625,20 @@ public final class WindowDiscovery: @unchecked Sendable {
                 let isOnScreen = onScreenIDs.contains(oldWin.id)
                 let isMinimized = oldWin.isMinimized && !isOnScreen
                 if isMinimized && !includeMinimized { continue }
+                if app.isHidden && !includeHidden { continue }
+
+                let isStageManagerStrip = isOnScreen && Self.isStageManagerStripBounds(
+                    cg.bounds, logicalSize: oldWin.frame.size, stripRects: stageManagerStripRects
+                )
+                let bounds = (!isStageManagerStrip && cg.bounds.width > 1 && cg.bounds.height > 1) ? cg.bounds : oldWin.frame
+                let isFullscreen: Bool
+                if let spaceMembership, spaceMembership.isBatchAvailable {
+                    isFullscreen = spaceMembership.isInFullscreenSpace(oldWin.id)
+                        || (oldWin.isFullscreen && Self.isFullscreenBounds(bounds, screenSizes: env.screenSizes))
+                } else {
+                    isFullscreen = oldWin.isFullscreen || Self.isFullscreenBounds(bounds, screenSizes: env.screenSizes)
+                }
+                if isFullscreen && !includeFullscreen { continue }
 
                 let onActiveSpace: Bool
                 if isOnScreen {
@@ -591,19 +647,15 @@ public final class WindowDiscovery: @unchecked Sendable {
                     if !isMinimized && !app.isHidden && !spaceMembership.belongsToAnySpace(oldWin.id) { continue }
                     onActiveSpace = !spaceMembership.activeSpaceIDs.isEmpty
                         ? spaceMembership.isOnActiveSpace(oldWin.id)
-                        : (!isMinimized && !app.isHidden && oldWin.isFullscreen)
+                        : (!isMinimized && !app.isHidden && isFullscreen)
                 } else {
-                    onActiveSpace = !isMinimized && !app.isHidden && oldWin.isFullscreen
+                    onActiveSpace = !isMinimized && !app.isHidden && isFullscreen
                 }
 
-                if !includeAllSpaces && !onActiveSpace && !isMinimized && !app.isHidden { continue }
+                if !includeAllSpaces && !onActiveSpace && !isMinimized && !app.isHidden && !isFullscreen { continue }
 
-                let isStageManagerStrip = isOnScreen && Self.isStageManagerStripBounds(
-                    cg.bounds, logicalSize: oldWin.frame.size, stripRects: stageManagerStripRects
-                )
                 if isStageManagerStrip { stageManagerOffStageIDs.insert(oldWin.id) }
 
-                let bounds = (!isStageManagerStrip && cg.bounds.width > 1 && cg.bounds.height > 1) ? cg.bounds : oldWin.frame
                 windowByID[oldWin.id] = WindowInfo(
                     id: oldWin.id,
                     pid: oldWin.pid,
@@ -614,7 +666,7 @@ public final class WindowDiscovery: @unchecked Sendable {
                     isMinimized: isMinimized,
                     isHidden: app.isHidden,
                     isOnActiveSpace: onActiveSpace,
-                    isFullscreen: oldWin.isFullscreen || Self.isFullscreenBounds(bounds, screenSizes: env.screenSizes)
+                    isFullscreen: isFullscreen
                 )
                 if let axEl = cached.axElements[oldWin.id] { axElementsByID[oldWin.id] = axEl }
                 zOrderByID[oldWin.id] = cg.zOrder
@@ -625,7 +677,9 @@ public final class WindowDiscovery: @unchecked Sendable {
         mergeExternalCGWindows(
             cgRecordsInOrder: cgRecordsInOrder, appByPID: appByPID, onScreenIDs: onScreenIDs,
             stageManagerStripRects: stageManagerStripRects, screenSizes: env.screenSizes,
-            spaceMembership: spaceMembership, includeMinimized: includeMinimized, includeAllSpaces: includeAllSpaces,
+            spaceMembership: spaceMembership,
+            includeMinimized: includeMinimized, includeHidden: includeHidden,
+            includeFullscreen: includeFullscreen, includeAllSpaces: includeAllSpaces,
             skipIDs: rejectedIDs, rejectActiveSpaceWithAX: false, skipUntiledHiddenOnActiveSpace: cached != nil,
             windowByID: &windowByID, zOrderByID: &zOrderByID,
             rejectedWindowIDs: &rejectedIDs, stageManagerOffStageIDs: &stageManagerOffStageIDs
@@ -660,6 +714,8 @@ public final class WindowDiscovery: @unchecked Sendable {
     private func performFullDiscover(
         env: DiscoveryEnv,
         includeMinimized: Bool,
+        includeHidden: Bool,
+        includeFullscreen: Bool,
         includeAllSpaces: Bool
     ) -> DiscoveredWindows {
         let appByPID = Dictionary(uniqueKeysWithValues: env.apps.map { ($0.pid, $0) })
@@ -677,7 +733,9 @@ public final class WindowDiscovery: @unchecked Sendable {
         mergeSelfWindows(
             env.selfWindows, cgByID: cgByID, onScreenIDs: onScreenIDs,
             stageManagerStripRects: stageManagerStripRects, screenSizes: env.screenSizes,
-            spaceMembership: spaceMembership, includeMinimized: includeMinimized, includeAllSpaces: includeAllSpaces,
+            spaceMembership: spaceMembership,
+            includeMinimized: includeMinimized, includeHidden: includeHidden,
+            includeFullscreen: includeFullscreen, includeAllSpaces: includeAllSpaces,
             windowByID: &windowByID, zOrderByID: &zOrderByID, stageManagerOffStageIDs: &stageManagerOffStageIDs
         )
 
@@ -688,7 +746,8 @@ public final class WindowDiscovery: @unchecked Sendable {
                 results.slots[idx] = Self.queryAXWindows(
                     for: externalApps[idx], cgByID: cgByID, onScreenIDs: onScreenIDs,
                     stageManagerStripRects: stageManagerStripRects, spaceMembership: spaceMembership,
-                    includeMinimized: includeMinimized, includeAllSpaces: includeAllSpaces
+                    includeMinimized: includeMinimized, includeHidden: includeHidden,
+                    includeFullscreen: includeFullscreen, includeAllSpaces: includeAllSpaces
                 )
             }
             for res in results.slots {
@@ -701,11 +760,13 @@ public final class WindowDiscovery: @unchecked Sendable {
             }
         }
 
-        if includeAllSpaces {
+        if includeAllSpaces || includeFullscreen || includeHidden || !hasAX {
             mergeExternalCGWindows(
                 cgRecordsInOrder: cgRecordsInOrder, appByPID: appByPID, onScreenIDs: onScreenIDs,
                 stageManagerStripRects: stageManagerStripRects, screenSizes: env.screenSizes,
-                spaceMembership: spaceMembership, includeMinimized: includeMinimized, includeAllSpaces: includeAllSpaces,
+                spaceMembership: spaceMembership,
+                includeMinimized: includeMinimized, includeHidden: includeHidden,
+                includeFullscreen: includeFullscreen, includeAllSpaces: includeAllSpaces,
                 skipIDs: seenAXWindowIDs, rejectActiveSpaceWithAX: hasAX, skipUntiledHiddenOnActiveSpace: false,
                 windowByID: &windowByID, zOrderByID: &zOrderByID,
                 rejectedWindowIDs: &rejectedWindowIDs, stageManagerOffStageIDs: &stageManagerOffStageIDs
@@ -741,6 +802,8 @@ public final class WindowDiscovery: @unchecked Sendable {
         stageManagerStripRects: [CGRect],
         spaceMembership: PrivateAPIs.SpaceWindowMembership?,
         includeMinimized: Bool,
+        includeHidden: Bool,
+        includeFullscreen: Bool,
         includeAllSpaces: Bool
     ) -> AppAXResult {
         var result = AppAXResult()
@@ -769,11 +832,13 @@ public final class WindowDiscovery: @unchecked Sendable {
                 result.stageManagerOffStageIDs.insert(wid)
             }
 
+            let isFullscreen = attrs.isFullscreen || (spaceMembership?.isInFullscreenSpace(wid) ?? false)
+
             let onActiveSpace: Bool
             if let spaceMembership, !spaceMembership.activeSpaceIDs.isEmpty {
                 onActiveSpace = spaceMembership.isOnActiveSpace(wid)
             } else {
-                onActiveSpace = onScreenIDs.contains(wid) || (!attrs.isMinimized && !app.isHidden && attrs.isFullscreen)
+                onActiveSpace = onScreenIDs.contains(wid) || (!attrs.isMinimized && !app.isHidden && isFullscreen)
             }
 
             let candidate = WindowFilter.Candidate(
@@ -788,10 +853,25 @@ public final class WindowDiscovery: @unchecked Sendable {
                 axSubrole: attrs.subrole,
                 isMinimized: attrs.isMinimized,
                 isHidden: app.isHidden,
-                isOnActiveSpace: onActiveSpace
+                isOnActiveSpace: onActiveSpace,
+                isFullscreen: isFullscreen
             )
-            guard WindowFilter.shouldInclude(candidate, includeMinimized: includeMinimized, includeAllSpaces: includeAllSpaces) else {
-                result.rejectedIDs.insert(wid)
+            guard WindowFilter.shouldInclude(
+                candidate,
+                includeMinimized: includeMinimized,
+                includeHidden: includeHidden,
+                includeFullscreen: includeFullscreen,
+                includeAllSpaces: includeAllSpaces
+            ) else {
+                if !WindowFilter.shouldInclude(
+                    candidate,
+                    includeMinimized: true,
+                    includeHidden: true,
+                    includeFullscreen: true,
+                    includeAllSpaces: true
+                ) {
+                    result.rejectedIDs.insert(wid)
+                }
                 continue
             }
 
@@ -805,7 +885,7 @@ public final class WindowDiscovery: @unchecked Sendable {
                 isMinimized: attrs.isMinimized,
                 isHidden: app.isHidden,
                 isOnActiveSpace: onActiveSpace,
-                isFullscreen: attrs.isFullscreen
+                isFullscreen: isFullscreen
             ))
             result.axElements[wid] = axWin
             result.zOrders[wid] = cg?.zOrder ?? Int.max
