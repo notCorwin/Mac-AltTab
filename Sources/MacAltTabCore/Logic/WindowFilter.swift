@@ -81,7 +81,7 @@ public enum WindowFilter {
         excludedWindowIDs: Set<CGWindowID> = [],
         includeMinimized: Bool = true,
         includeHidden: Bool = false,
-        includeFullscreen: Bool = true,
+        includeFullscreen: Bool = false,
         includeAllSpaces: Bool = true
     ) -> Bool {
         guard candidate.windowID != kCGNullWindowID else { return false }

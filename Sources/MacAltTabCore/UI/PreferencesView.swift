@@ -183,9 +183,9 @@ public struct PreferencesView: View {
     private var windowBehaviorSection: some View {
         Section {
             Toggle("包含所有桌面空间", isOn: $preferences.includeAllSpaces)
-            Toggle("包含全屏窗口", isOn: $preferences.includeFullscreen)
             Toggle("包含最小化的窗口", isOn: $preferences.includeMinimized)
             Toggle("包含隐藏的窗口", isOn: $preferences.includeHidden)
+            Toggle("包含全屏窗口", isOn: $preferences.includeFullscreen)
         } header: {
             Text("窗口列表范围")
         }

@@ -99,6 +99,7 @@ struct WindowFilterTests {
             isRegularApp: true, layer: 0, bounds: CGRect(x: 0, y: 43, width: 1710, height: 1069),
             isMinimized: false, isOnActiveSpace: false, isFullscreen: true
         )
+        #expect(!WindowFilter.shouldInclude(offSpaceFullscreen))
         #expect(WindowFilter.shouldInclude(offSpaceFullscreen, includeFullscreen: true, includeAllSpaces: false))
         #expect(!WindowFilter.shouldInclude(offSpaceFullscreen, includeFullscreen: false, includeAllSpaces: true))
 
@@ -107,6 +108,7 @@ struct WindowFilterTests {
             isRegularApp: true, layer: 0, bounds: CGRect(x: 0, y: 43, width: 1710, height: 1069),
             isMinimized: false, isOnActiveSpace: true, isFullscreen: true
         )
+        #expect(!WindowFilter.shouldInclude(activeSpaceFullscreen))
         #expect(WindowFilter.shouldInclude(activeSpaceFullscreen, includeFullscreen: true, includeAllSpaces: false))
         #expect(!WindowFilter.shouldInclude(activeSpaceFullscreen, includeFullscreen: false, includeAllSpaces: true))
     }
@@ -120,9 +122,9 @@ struct WindowFilterTests {
 
         let prefs = AppPreferences(defaults: defaults)
         #expect(prefs.includeAllSpaces == true)
-        #expect(prefs.includeFullscreen == true)
         #expect(prefs.includeMinimized == true)
         #expect(prefs.includeHidden == false)
+        #expect(prefs.includeFullscreen == false)
     }
 
     @Test("Identifies switchable in-process standard NSWindows while rejecting HUD panels and floating chrome")

@@ -113,7 +113,7 @@ public final class WindowDiscovery: @unchecked Sendable {
         cached: DiscoveredWindows?,
         includeMinimized: Bool = true,
         includeHidden: Bool = false,
-        includeFullscreen: Bool = true,
+        includeFullscreen: Bool = false,
         includeAllSpaces: Bool = true,
         mruHeadWindowID: CGWindowID? = nil
     ) -> DiscoveredWindows {
@@ -134,7 +134,7 @@ public final class WindowDiscovery: @unchecked Sendable {
         cached: DiscoveredWindows?,
         includeMinimized: Bool = true,
         includeHidden: Bool = false,
-        includeFullscreen: Bool = true,
+        includeFullscreen: Bool = false,
         includeAllSpaces: Bool = true,
         mruHeadWindowID: CGWindowID? = nil
     ) async -> DiscoveredWindows {
@@ -157,7 +157,7 @@ public final class WindowDiscovery: @unchecked Sendable {
     public func discoverAsync(
         includeMinimized: Bool = true,
         includeHidden: Bool = false,
-        includeFullscreen: Bool = true,
+        includeFullscreen: Bool = false,
         includeAllSpaces: Bool = true
     ) async -> DiscoveredWindows {
         let env = captureEnvironment()

@@ -88,9 +88,9 @@ public final class AppPreferences: ObservableObject {
     private enum Keys {
         static let showThumbnails = "MacAltTab.showThumbnails"
         static let includeAllSpaces = "MacAltTab.includeAllSpaces"
-        static let includeFullscreen = "MacAltTab.includeFullscreen"
         static let includeMinimized = "MacAltTab.includeMinimized"
         static let includeHidden = "MacAltTab.includeHidden"
+        static let includeFullscreen = "MacAltTab.includeFullscreen"
         static let screenTarget = "MacAltTab.screenTarget"
         static let cardSize = "MacAltTab.cardSize"
     }
@@ -105,16 +105,16 @@ public final class AppPreferences: ObservableObject {
         didSet { defaults.set(includeAllSpaces, forKey: Keys.includeAllSpaces) }
     }
 
-    @Published public var includeFullscreen: Bool {
-        didSet { defaults.set(includeFullscreen, forKey: Keys.includeFullscreen) }
-    }
-
     @Published public var includeMinimized: Bool {
         didSet { defaults.set(includeMinimized, forKey: Keys.includeMinimized) }
     }
 
     @Published public var includeHidden: Bool {
         didSet { defaults.set(includeHidden, forKey: Keys.includeHidden) }
+    }
+
+    @Published public var includeFullscreen: Bool {
+        didSet { defaults.set(includeFullscreen, forKey: Keys.includeFullscreen) }
     }
 
     @Published public var screenTarget: SwitcherScreenTarget {
@@ -129,9 +129,9 @@ public final class AppPreferences: ObservableObject {
         self.defaults = defaults
         self.showThumbnails = defaults.object(forKey: Keys.showThumbnails) as? Bool ?? true
         self.includeAllSpaces = defaults.object(forKey: Keys.includeAllSpaces) as? Bool ?? true
-        self.includeFullscreen = defaults.object(forKey: Keys.includeFullscreen) as? Bool ?? true
         self.includeMinimized = defaults.object(forKey: Keys.includeMinimized) as? Bool ?? true
         self.includeHidden = defaults.object(forKey: Keys.includeHidden) as? Bool ?? false
+        self.includeFullscreen = defaults.object(forKey: Keys.includeFullscreen) as? Bool ?? false
         self.screenTarget = SwitcherScreenTarget(rawValue: defaults.string(forKey: Keys.screenTarget) ?? "") ?? .mouseScreen
         self.cardSize = CardSizePreset(rawValue: defaults.string(forKey: Keys.cardSize) ?? "") ?? .regular
     }
