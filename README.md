@@ -1,8 +1,6 @@
 # Mac AltTab
 
-让 macOS `⌘ + Tab` 模仿 Windows `Alt + Tab`，按 **单个窗口（而不是按应用）** 切屏。
-
-<img width="1710" height="1112" alt="image" src="https://github.com/user-attachments/assets/d4028886-5693-480f-a968-943cfdbeb397" />
+让 macOS `⌘ + Tab` 按 **单个窗口（而不是按应用）** 切屏。
 
 ## 安装
 
@@ -10,11 +8,7 @@
 curl -fsSL https://raw.githubusercontent.com/notCorwin/Mac-AltTab/main/install.sh | bash
 ```
 
-从源码构建安装：
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/notCorwin/Mac-AltTab/main/install.sh | SOURCE=1 bash
-```
+<img width="1710" height="1112" alt="image" src="https://github.com/user-attachments/assets/d4028886-5693-480f-a968-943cfdbeb397" />
 
 ## 需要的系统权限
 
