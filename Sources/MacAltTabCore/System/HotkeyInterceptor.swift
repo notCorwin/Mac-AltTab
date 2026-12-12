@@ -1,6 +1,7 @@
 import Carbon
 import CoreGraphics
 import Foundation
+import os
 
 /// High-level actions emitted by the global hotkey interceptor.
 public enum HotkeyAction: Equatable, Sendable {
@@ -12,6 +13,8 @@ public enum HotkeyAction: Equatable, Sendable {
     case minimizeSelectedWindow
     case hideSelectedApp
     case quitSelectedApp
+
+    fileprivate var endsSession: Bool { self == .commit || self == .cancel }
 }
 
 /// Pure event classification logic for unit testing and deterministic CGEvent handling.
@@ -27,17 +30,11 @@ public enum HotkeyEventEvaluator {
     }
 
     public static func requiredFlag(for modifier: TriggerModifier) -> CGEventFlags {
-        switch modifier {
-        case .command: return .maskCommand
-        case .option: return .maskAlternate
-        }
+        modifier == .command ? .maskCommand : .maskAlternate
     }
 
     public static func forbiddenFlags(for modifier: TriggerModifier) -> CGEventFlags {
-        switch modifier {
-        case .command: return [.maskAlternate, .maskControl]
-        case .option: return [.maskCommand, .maskControl]
-        }
+        modifier == .command ? [.maskAlternate, .maskControl] : [.maskCommand, .maskControl]
     }
 
     /// Evaluates a keyDown, keyUp, or flagsChanged event against current switcher state.
@@ -49,207 +46,293 @@ public enum HotkeyEventEvaluator {
         isSwitcherActive: Bool,
         isEnabled: Bool
     ) -> Evaluation {
-        guard isEnabled else {
-            return Evaluation(action: nil, consumeEvent: false)
-        }
+        let pass = Evaluation(action: nil, consumeEvent: false)
+        guard isEnabled else { return pass }
 
-        let triggerFlag = requiredFlag(for: triggerModifier)
-        let forbidden = forbiddenFlags(for: triggerModifier)
-        let hasTrigger = flags.contains(triggerFlag)
-        let hasForbidden = !flags.intersection(forbidden).isEmpty
+        let hasTrigger = flags.contains(requiredFlag(for: triggerModifier))
+        let hasForbidden = !flags.intersection(forbiddenFlags(for: triggerModifier)).isEmpty
 
-        if eventType == .flagsChanged {
-            if isSwitcherActive && !hasTrigger {
-                return Evaluation(action: .commit, consumeEvent: false)
-            }
-            return Evaluation(action: nil, consumeEvent: false)
+        if isSwitcherActive && !hasTrigger {
+            if eventType == .flagsChanged { return Evaluation(action: .commit, consumeEvent: false) }
+            // Missed modifier release: dismiss without consuming ordinary input.
+            if eventType == .keyDown || eventType == .keyUp { return Evaluation(action: .cancel, consumeEvent: false) }
         }
+        guard eventType == .keyDown, !hasForbidden else { return pass }
 
-        if eventType == .keyUp {
-            if isSwitcherActive && keyCode == Int64(kVK_Tab) {
-                return Evaluation(action: nil, consumeEvent: true)
-            }
-            return Evaluation(action: nil, consumeEvent: false)
+        if keyCode == Int64(kVK_Tab) && hasTrigger {
+            return Evaluation(action: .triggerOrCycle(flags.contains(.maskShift) ? .backward : .forward), consumeEvent: true)
         }
+        guard isSwitcherActive else { return pass }
 
-        guard eventType == .keyDown else {
-            return Evaluation(action: nil, consumeEvent: false)
+        let action: HotkeyAction? = switch Int(keyCode) {
+        case kVK_Escape, kVK_ANSI_Period: .cancel
+        case kVK_Return, kVK_ANSI_KeypadEnter, kVK_Space: .commit
+        case kVK_LeftArrow: .navigate(.left)
+        case kVK_RightArrow: .navigate(.right)
+        case kVK_UpArrow: .navigate(.up)
+        case kVK_DownArrow: .navigate(.down)
+        case kVK_ANSI_W: .closeSelectedWindow
+        case kVK_ANSI_M: .minimizeSelectedWindow
+        case kVK_ANSI_H: .hideSelectedApp
+        case kVK_ANSI_Q: .quitSelectedApp
+        default: nil
         }
-
-        // Trigger or cycle on Trigger + [Shift] + Tab
-        if keyCode == Int64(kVK_Tab) && hasTrigger && !hasForbidden {
-            let direction: SwitchDirection = flags.contains(.maskShift) ? .backward : .forward
-            return Evaluation(action: .triggerOrCycle(direction), consumeEvent: true)
-        }
-
-        // Remaining shortcuts only apply while the switcher HUD is active
-        guard isSwitcherActive else {
-            return Evaluation(action: nil, consumeEvent: false)
-        }
-
-        switch Int(keyCode) {
-        case kVK_Escape:
-            return Evaluation(action: .cancel, consumeEvent: true)
-        case kVK_ANSI_Period where hasTrigger:
-            return Evaluation(action: .cancel, consumeEvent: true)
-        case kVK_Return, kVK_ANSI_KeypadEnter, kVK_Space:
-            return Evaluation(action: .commit, consumeEvent: true)
-        case kVK_LeftArrow:
-            return Evaluation(action: .navigate(.left), consumeEvent: true)
-        case kVK_RightArrow:
-            return Evaluation(action: .navigate(.right), consumeEvent: true)
-        case kVK_UpArrow:
-            return Evaluation(action: .navigate(.up), consumeEvent: true)
-        case kVK_DownArrow:
-            return Evaluation(action: .navigate(.down), consumeEvent: true)
-        case kVK_ANSI_W where hasTrigger && !hasForbidden:
-            return Evaluation(action: .closeSelectedWindow, consumeEvent: true)
-        case kVK_ANSI_M where hasTrigger && !hasForbidden:
-            return Evaluation(action: .minimizeSelectedWindow, consumeEvent: true)
-        case kVK_ANSI_H where hasTrigger && !hasForbidden:
-            return Evaluation(action: .hideSelectedApp, consumeEvent: true)
-        case kVK_ANSI_Q where hasTrigger && !hasForbidden:
-            return Evaluation(action: .quitSelectedApp, consumeEvent: true)
-        default:
-            return Evaluation(action: nil, consumeEvent: false)
-        }
+        return Evaluation(action: action, consumeEvent: action != nil)
     }
 }
 
-/// Manages a session-level CGEventTap that intercepts Cmd+Tab (or Option+Tab) before macOS handles it.
+struct HotkeyCaptureState: Sendable {
+    struct Output: Sendable {
+        var action: HotkeyAction?
+        var sessionID: UInt64 = 0
+        var consumeEvent = false
+        var triggerModifierDown = false
+        var tapInterrupted = false
+    }
+
+    var isEnabled = true
+    var triggerModifier: TriggerModifier = .command
+    var isSwitcherActive = false
+    private(set) var sessionID: UInt64 = 0
+    private var invalidatedThrough: UInt64 = 0
+    private var consumedKeys: Set<Int64> = []
+    private var wasTriggerModifierDown = false
+
+    mutating func beginSession() -> UInt64 {
+        if !isSwitcherActive {
+            isSwitcherActive = true
+            sessionID += 1
+        }
+        return sessionID
+    }
+
+    mutating func endSession(_ id: UInt64) {
+        invalidatedThrough = max(invalidatedThrough, id)
+        if sessionID == id { isSwitcherActive = false }
+    }
+
+    func canDeliver(_ id: UInt64) -> Bool { id > invalidatedThrough }
+
+    mutating func reset() {
+        endSession(sessionID)
+        consumedKeys.removeAll()
+        wasTriggerModifierDown = false
+    }
+
+    mutating func handleEvent(type: CGEventType, keyCode: Int64 = 0, flags: CGEventFlags = []) -> Output {
+        if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+            reset()
+            return Output(tapInterrupted: true)
+        }
+        guard isEnabled else { return Output() }
+
+        var output = Output()
+        let isDown = flags.contains(HotkeyEventEvaluator.requiredFlag(for: triggerModifier))
+        if type == .flagsChanged {
+            let isClean = flags.intersection(HotkeyEventEvaluator.forbiddenFlags(for: triggerModifier)).isEmpty
+            output.triggerModifierDown = isDown && isClean && !wasTriggerModifierDown && !isSwitcherActive
+        }
+        wasTriggerModifierDown = isDown
+
+        let evaluation = HotkeyEventEvaluator.evaluate(
+            eventType: type, keyCode: keyCode, flags: flags,
+            triggerModifier: triggerModifier, isSwitcherActive: isSwitcherActive, isEnabled: true
+        )
+
+        if type == .keyUp {
+            output.consumeEvent = consumedKeys.remove(keyCode) != nil
+        } else if type == .keyDown {
+            if case .triggerOrCycle = evaluation.action { _ = beginSession() }
+            if evaluation.consumeEvent { consumedKeys.insert(keyCode) } else { consumedKeys.remove(keyCode) }
+            output.consumeEvent = evaluation.consumeEvent
+        }
+
+        if let action = evaluation.action, isSwitcherActive {
+            output.action = action
+            output.sessionID = sessionID
+            if action.endsSession { isSwitcherActive = false }
+        }
+        return output
+    }
+}
+
+/// Intercepts Cmd+Tab (or Option+Tab) on a dedicated thread and delivers switcher actions on the main actor.
 @MainActor
 public final class HotkeyInterceptor {
-    public var isEnabled: Bool = true
-    public var triggerModifier: TriggerModifier = .command
-    public var isSwitcherActive: Bool = false
+    private var capture = OSAllocatedUnfairLock(initialState: HotkeyCaptureState())
+    private var eventTap: HotkeyTap?
+    private var presentedSessionID: UInt64?
+
+    public var isEnabled: Bool {
+        get { capture.withLock { $0.isEnabled } }
+        set { updateConfig(ifChanged: newValue != isEnabled) { $0.isEnabled = newValue } }
+    }
+
+    public var triggerModifier: TriggerModifier {
+        get { capture.withLock { $0.triggerModifier } }
+        set { updateConfig(ifChanged: newValue != triggerModifier) { $0.triggerModifier = newValue } }
+    }
+
+    public var isSwitcherActive: Bool {
+        get { capture.withLock { $0.isSwitcherActive } }
+        set {
+            if newValue {
+                presentedSessionID = capture.withLock { $0.beginSession() }
+            } else if let sid = presentedSessionID {
+                presentedSessionID = nil
+                capture.withLock { $0.endSession(sid) }
+            }
+        }
+    }
 
     public var onAction: ((HotkeyAction) -> Void)?
     public var onTriggerModifierDown: (() -> Void)?
-
-    private var eventTap: CFMachPort?
-    private var runLoopSource: CFRunLoopSource?
-    private var wasTriggerModifierDown: Bool = false
-
-    public var isRunning: Bool {
-        eventTap != nil
-    }
+    public var isRunning: Bool { eventTap?.isRunning == true }
 
     public init() {}
+    deinit { eventTap?.stop() }
 
     @discardableResult
     public func start() -> Bool {
-        if let tap = eventTap {
-            CGEvent.tapEnable(tap: tap, enable: true)
-            return true
+        if isRunning { return true }
+        if eventTap != nil { stop() }
+        let tap = HotkeyTap(capture: capture) { [weak self] tap, output in
+            self?.deliver(output, from: tap)
         }
+        guard tap.start() else { return false }
+        eventTap = tap
+        return true
+    }
 
+    public func stop() {
+        var next = HotkeyCaptureState()
+        (next.isEnabled, next.triggerModifier) = (isEnabled, triggerModifier)
+        eventTap?.stop()
+        eventTap = nil
+        capture = OSAllocatedUnfairLock(initialState: next)
+        cancelPresentedSession()
+    }
+
+    private func updateConfig(ifChanged: Bool, _ mutate: @Sendable (inout HotkeyCaptureState) -> Void) {
+        guard ifChanged else { return }
+        capture.withLock { $0.reset(); mutate(&$0) }
+        cancelPresentedSession()
+    }
+
+    private func cancelPresentedSession() {
+        guard presentedSessionID != nil else { return }
+        presentedSessionID = nil
+        onAction?(.cancel)
+    }
+
+    private func deliver(_ output: HotkeyCaptureState.Output, from tap: HotkeyTap) {
+        guard eventTap === tap else { return }
+        if output.tapInterrupted { cancelPresentedSession(); return }
+        if output.triggerModifierDown { onTriggerModifierDown?() }
+        guard let action = output.action, capture.withLock({ $0.canDeliver(output.sessionID) }) else { return }
+
+        if case .triggerOrCycle = action { presentedSessionID = output.sessionID }
+        guard presentedSessionID == output.sessionID else { return }
+        if action.endsSession { isSwitcherActive = false }
+        onAction?(action)
+    }
+}
+
+private final class HotkeyTap: Sendable {
+    private let state = OSAllocatedUnfairLock<(port: CFMachPort, source: CFRunLoopSource, runLoop: CFRunLoop?)?>(uncheckedState: nil)
+    private let capture: OSAllocatedUnfairLock<HotkeyCaptureState>
+    private let onOutput: @MainActor @Sendable (HotkeyTap, HotkeyCaptureState.Output) -> Void
+
+    var isRunning: Bool {
+        guard let current = state.withLockUnchecked({ $0 }), CFMachPortIsValid(current.port) else { return false }
+        return current.runLoop == nil || CGEvent.tapIsEnabled(tap: current.port)
+    }
+
+    init(
+        capture: OSAllocatedUnfairLock<HotkeyCaptureState>,
+        onOutput: @escaping @MainActor @Sendable (HotkeyTap, HotkeyCaptureState.Output) -> Void
+    ) {
+        self.capture = capture
+        self.onOutput = onOutput
+    }
+
+    func start() -> Bool {
         let mask =
             (CGEventMask(1) << CGEventType.keyDown.rawValue) |
             (CGEventMask(1) << CGEventType.keyUp.rawValue) |
             (CGEventMask(1) << CGEventType.flagsChanged.rawValue)
-
-        let refcon = Unmanaged.passUnretained(self).toOpaque()
         guard let tap = CGEvent.tapCreate(
             tap: .cgSessionEventTap,
             place: .headInsertEventTap,
             options: .defaultTap,
             eventsOfInterest: mask,
-            callback: hotkeyTapCallback,
-            userInfo: refcon
-        ) else {
+            callback: { _, type, event, refcon in
+                guard let refcon else { return Unmanaged.passUnretained(event) }
+                let tap = Unmanaged<HotkeyTap>.fromOpaque(refcon).takeUnretainedValue()
+                return tap.shouldConsume(type: type, event: event) ? nil : Unmanaged.passUnretained(event)
+            },
+            userInfo: Unmanaged.passUnretained(self).toOpaque()
+        ) else { return false }
+
+        CGEvent.tapEnable(tap: tap, enable: false)
+        guard let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0) else {
+            CFMachPortInvalidate(tap)
             return false
         }
 
-        let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
-        CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
-        CGEvent.tapEnable(tap: tap, enable: true)
-
-        self.eventTap = tap
-        self.runLoopSource = source
+        state.withLockUnchecked { $0 = (tap, source, nil) }
+        let thread = Thread { [self] in run() }
+        thread.name = "Mac AltTab keyboard event tap"
+        thread.qualityOfService = .userInteractive
+        thread.start()
         return true
     }
 
-    public func stop() {
-        if let tap = eventTap {
-            CGEvent.tapEnable(tap: tap, enable: false)
-            CFMachPortInvalidate(tap)
+    func stop() {
+        capture.withLock { $0.isEnabled = false }
+        guard let prev = takeState() else { return }
+        if CFMachPortIsValid(prev.port) { CGEvent.tapEnable(tap: prev.port, enable: false) }
+        CFMachPortInvalidate(prev.port)
+        if let runLoop = prev.runLoop {
+            CFRunLoopPerformBlock(runLoop, CFRunLoopMode.defaultMode.rawValue) { CFRunLoopStop(CFRunLoopGetCurrent()) }
+            CFRunLoopWakeUp(runLoop)
         }
-        if let source = runLoopSource {
-            CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
-        }
-        eventTap = nil
-        runLoopSource = nil
     }
 
-    fileprivate func handleEvent(
-        type: CGEventType,
-        keyCode: Int64,
-        flags: CGEventFlags
-    ) -> Bool {
-        if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-            if let tap = eventTap {
-                CGEvent.tapEnable(tap: tap, enable: true)
-            }
-            return false
-        }
-
-        // Speculative rising-edge detection of trigger modifier (e.g. Command down ~30-150ms before Tab)
-        if type == .flagsChanged && isEnabled {
-            let triggerFlag = HotkeyEventEvaluator.requiredFlag(for: triggerModifier)
-            let forbidden = HotkeyEventEvaluator.forbiddenFlags(for: triggerModifier)
-            let isDownCleanly = flags.contains(triggerFlag) && flags.intersection(forbidden).isEmpty
-            if isDownCleanly && !wasTriggerModifierDown && !isSwitcherActive {
-                let preHandler = onTriggerModifierDown
-                DispatchQueue.main.async {
-                    preHandler?()
-                }
-            }
-            wasTriggerModifierDown = flags.contains(triggerFlag)
-        }
-
-        let evaluation = HotkeyEventEvaluator.evaluate(
-            eventType: type,
-            keyCode: keyCode,
-            flags: flags,
-            triggerModifier: triggerModifier,
-            isSwitcherActive: isSwitcherActive,
-            isEnabled: isEnabled
-        )
-
-        if let action = evaluation.action {
-            // Mark active synchronously on initial trigger so fast follow-up keyUps / modifier releases
-            // are immediately captured by the tap.
-            if case .triggerOrCycle = action {
-                isSwitcherActive = true
-            } else if action == .commit || action == .cancel {
-                isSwitcherActive = false
-            }
-
-            // Dispatch asynchronously on next main turn to keep CGEventTap callback latency sub-millisecond
-            let handler = onAction
-            DispatchQueue.main.async {
-                handler?(action)
-            }
-        }
-
-        return evaluation.consumeEvent
+    private func takeState() -> (port: CFMachPort, source: CFRunLoopSource, runLoop: CFRunLoop?)? {
+        state.withLockUnchecked { current in defer { current = nil }; return current }
     }
-}
 
-private func hotkeyTapCallback(
-    proxy: CGEventTapProxy,
-    type: CGEventType,
-    event: CGEvent,
-    refcon: UnsafeMutableRawPointer?
-) -> Unmanaged<CGEvent>? {
-    guard let refcon else {
-        return Unmanaged.passUnretained(event)
+    private func run() {
+        let runLoop = CFRunLoopGetCurrent()!
+        let installed = state.withLockUnchecked { current -> Bool in
+            guard let tap = current?.port, let source = current?.source else { return false }
+            CFRunLoopAddSource(runLoop, source, .defaultMode)
+            current?.runLoop = runLoop
+            CGEvent.tapEnable(tap: tap, enable: true)
+            return true
+        }
+        guard installed else { return }
+        CFRunLoopRun()
+
+        // Unexpected exit (e.g., port invalidated by macOS): clean up and cancel active session.
+        guard let prev = takeState() else { return }
+        CFMachPortInvalidate(prev.port)
+        capture.withLock { $0.reset() }
+        DispatchQueue.main.async { [self] in onOutput(self, .init(tapInterrupted: true)) }
     }
-    let interceptor = Unmanaged<HotkeyInterceptor>.fromOpaque(refcon).takeUnretainedValue()
-    let keyCode = event.getIntegerValueField(.keyboardEventKeycode)
-    let flags = event.flags
-    let shouldConsume = MainActor.assumeIsolated {
-        interceptor.handleEvent(type: type, keyCode: keyCode, flags: flags)
+
+    func shouldConsume(type: CGEventType, event: CGEvent) -> Bool {
+        let isKey = type == .keyDown || type == .keyUp
+        let keyCode = isKey ? event.getIntegerValueField(.keyboardEventKeycode) : 0
+        let flags = isKey || type == .flagsChanged ? event.flags : []
+        let output = capture.withLock { $0.handleEvent(type: type, keyCode: keyCode, flags: flags) }
+        if output.tapInterrupted {
+            state.withLockUnchecked { if let tap = $0?.port { CGEvent.tapEnable(tap: tap, enable: true) } }
+        }
+        if output.action != nil || output.triggerModifierDown || output.tapInterrupted {
+            DispatchQueue.main.async { [self] in onOutput(self, output) }
+        }
+        return output.consumeEvent
     }
-    return shouldConsume ? nil : Unmanaged.passUnretained(event)
 }

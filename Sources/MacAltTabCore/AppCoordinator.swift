@@ -212,6 +212,12 @@ public final class AppCoordinator {
         interceptor.triggerModifier = .command
         viewModel.triggerSymbol = TriggerModifier.command.symbol
 
+        permissions.$hasAccessibility
+            .dropFirst()
+            .filter { !$0 }
+            .sink { [weak self] _ in self?.interceptor.stop() }
+            .store(in: &cancellables)
+
         preferences.$showThumbnails
             .filter { $0 }
             .sink { [weak self] _ in self?.thumbnailProvider.resetCaptureBlocked() }
