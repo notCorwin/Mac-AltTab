@@ -179,9 +179,9 @@ public struct PreferencesView: View {
             rowDivider
             settingsRow("额外包含") {
                 HStack(spacing: 0) {
-                    Toggle("最小化窗口", isOn: $preferences.includeMinimized)
+                    Toggle("最小化的窗口", isOn: $preferences.includeMinimized)
                     Spacer(minLength: 12)
-                    Toggle("已隐藏窗口", isOn: $preferences.includeHidden)
+                    Toggle("隐藏的窗口", isOn: $preferences.includeHidden)
                     Spacer(minLength: 12)
                     Toggle("全屏窗口", isOn: $preferences.includeFullscreen)
                 }
