@@ -4,7 +4,7 @@ import SwiftUI
 
 @MainActor
 public final class PreferencesWindowController: NSObject, NSWindowDelegate {
-    private var window: NSWindow?
+    private(set) lazy var window = makeWindow()
     private let preferences: AppPreferences
     private let permissions: PermissionManager
     public var onRelaunch: (() -> Void)?
@@ -24,48 +24,58 @@ public final class PreferencesWindowController: NSObject, NSWindowDelegate {
             NSApp.setActivationPolicy(.regular)
         }
 
-        let targetWindow: NSWindow
-        if let existing = window {
-            targetWindow = existing
-            if existing.isMiniaturized {
-                existing.deminiaturize(nil)
-            }
-        } else {
-            let contentView = PreferencesView(
-                preferences: preferences,
-                permissions: permissions,
-                onRelaunch: { [weak self] in self?.onRelaunch?() },
-                onQuit: { [weak self] in self?.onQuit?() }
-            )
-            let hosting = NSHostingController(rootView: contentView)
-
-            let newWindow = NSWindow(
-                contentRect: NSRect(x: 0, y: 0, width: 520, height: 520),
-                styleMask: [.titled, .closable, .miniaturizable, .resizable],
-                backing: .buffered,
-                defer: false
-            )
-            newWindow.title = "Mac AltTab 设置"
-            newWindow.minSize = NSSize(width: 480, height: 460)
-            newWindow.level = .normal
-            newWindow.collectionBehavior = [.primary, .managed, .participatesInCycle]
-            newWindow.delegate = self
-            newWindow.contentViewController = hosting
-            newWindow.center()
-            newWindow.isReleasedWhenClosed = false
-            self.window = newWindow
-            targetWindow = newWindow
+        if window.isMiniaturized {
+            window.deminiaturize(nil)
         }
-
-        targetWindow.makeKeyAndOrderFront(nil)
+        window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
 
         if switchedToRegular {
-            DispatchQueue.main.async {
-                targetWindow.makeKeyAndOrderFront(nil)
+            DispatchQueue.main.async { [window] in
+                window.makeKeyAndOrderFront(nil)
                 NSRunningApplication.current.activate(options: [.activateAllWindows])
             }
         }
+    }
+
+    private func makeWindow() -> NSWindow {
+        let content = PreferencesView(
+            preferences: preferences,
+            permissions: permissions,
+            onHide: { [weak self] in self?.window.performClose(nil) },
+            onRelaunch: { [weak self] in self?.onRelaunch?() },
+            onQuit: { [weak self] in self?.onQuit?() }
+        )
+        let hosting = NSHostingController(rootView: content)
+        let window = NSWindow(contentViewController: hosting)
+        window.styleMask = [.titled, .closable, .miniaturizable, .fullSizeContentView]
+        window.title = "Mac AltTab 设置"
+        window.titlebarSeparatorStyle = .none
+        window.titlebarAppearsTransparent = true
+        window.backgroundColor = .windowBackgroundColor
+        window.isMovableByWindowBackground = true
+        window.collectionBehavior = [.primary, .managed, .participatesInCycle]
+        window.isReleasedWhenClosed = false
+        window.delegate = self
+
+        // Size before centering. The hosting controller tracks subsequent changes in content height.
+        window.setContentSize(hosting.view.fittingSize)
+        updateHeightLimit(for: window)
+        window.center()
+        return window
+    }
+
+    public func windowDidChangeScreen(_ notification: Notification) {
+        if let window = notification.object as? NSWindow {
+            updateHeightLimit(for: window)
+        }
+    }
+
+    private func updateHeightLimit(for window: NSWindow) {
+        guard let screen = window.screen ?? NSScreen.main,
+              let hosting = window.contentViewController as? NSHostingController<PreferencesView> else { return }
+        let titlebarHeight = window.frame.height - window.contentLayoutRect.height
+        hosting.rootView.maxContentHeight = screen.visibleFrame.height - titlebarHeight
     }
 
     public func windowWillClose(_ notification: Notification) {
@@ -79,165 +89,173 @@ public final class PreferencesWindowController: NSObject, NSWindowDelegate {
 public struct PreferencesView: View {
     @ObservedObject var preferences: AppPreferences
     @ObservedObject var permissions: PermissionManager
-    var onRelaunch: (() -> Void)?
-    var onQuit: (() -> Void)?
+    private let onHide: (() -> Void)?
+    private let onRelaunch: (() -> Void)?
+    private let onQuit: (() -> Void)?
+    var maxContentHeight: CGFloat?
     @State private var launchAtLogin: Bool = SMAppService.mainApp.status == .enabled
     @State private var loginItemError: String?
 
     public init(
         preferences: AppPreferences,
         permissions: PermissionManager,
+        onHide: (() -> Void)? = nil,
         onRelaunch: (() -> Void)? = nil,
         onQuit: (() -> Void)? = nil
     ) {
         self.preferences = preferences
         self.permissions = permissions
+        self.onHide = onHide
         self.onRelaunch = onRelaunch
         self.onQuit = onQuit
     }
 
     public var body: some View {
-        Form {
-            if !permissions.hasAccessibility || !permissions.hasScreenRecording {
-                permissionsSection
+        VStack(spacing: 0) {
+            ViewThatFits(in: .vertical) {
+                settingsCards
+                ScrollView { settingsCards }.clipped()
             }
-            windowBehaviorSection
-            appearanceSection
-            systemSection
+            Divider()
+            footer
         }
-        .formStyle(.grouped)
-        .frame(minWidth: 480, minHeight: 460)
+        .frame(width: 540)
+        .frame(maxHeight: maxContentHeight)
+        .fixedSize(horizontal: false, vertical: true)
         .onAppear {
             permissions.refreshStatus()
             launchAtLogin = SMAppService.mainApp.status == .enabled
         }
     }
 
-    private var permissionsSection: some View {
-        Section {
+    private var settingsCards: some View {
+        VStack(spacing: 14) {
             if !permissions.hasAccessibility {
-                HStack(spacing: 12) {
-                    permissionIcon(systemName: "hand.raised.slash", color: .orange)
-
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("辅助功能权限（必需）")
-                            .font(.headline)
-                        Text("需要授予辅助功能权限才能拦截系统 Cmd + Tab 并枚举/切换窗口。")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-
-                    Spacer()
-
-                    Button("前往授权") {
-                        permissions.promptAccessibility()
-                        permissions.openAccessibilitySettings()
-                    }
-                    .buttonStyle(.borderedProminent)
-                }
-                .padding(.vertical, 2)
+                accessibilityNotice
             }
+            settingsCard {
+                toggleRow("包含所有桌面空间", isOn: $preferences.includeAllSpaces)
+                rowDivider
+                toggleRow("包含最小化的窗口", isOn: $preferences.includeMinimized)
+                rowDivider
+                toggleRow("包含隐藏的窗口", isOn: $preferences.includeHidden)
+                rowDivider
+                toggleRow("包含全屏窗口", isOn: $preferences.includeFullscreen)
+            }
+            appearanceCard
+            systemCard
+        }
+        .padding(.horizontal, 20)
+        .padding(.top, 14)
+        .padding(.bottom, 16)
+        .fixedSize(horizontal: false, vertical: true)
+    }
 
+    private var accessibilityNotice: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+            Text("需要辅助功能权限才能用 ⌘Tab 切换窗口。")
+                .font(.callout)
+            Spacer()
+            Button("前往授权") {
+                permissions.promptAccessibility()
+                permissions.openAccessibilitySettings()
+            }
+            .buttonStyle(.borderedProminent)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(.orange.opacity(0.28), lineWidth: 1)
+        }
+    }
+
+    private var appearanceCard: some View {
+        settingsCard {
+            toggleRow("显示窗口实时缩略图", isOn: $preferences.showThumbnails)
             if !permissions.hasScreenRecording {
-                HStack(spacing: 12) {
-                    permissionIcon(systemName: "rectangle.dashed.badge.record", color: .secondary)
-
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("录屏权限（可选，用于窗口缩略图）")
-                            .font(.headline)
-                        Text("未授权时将使用应用图标与标题卡片；在系统设置授权后需重新打开本应用生效。")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                rowDivider
+                HStack(spacing: 10) {
+                    Image(systemName: "rectangle.dashed.badge.record")
+                    Text("如需显示缩略图，请允许录屏并重启应用。\n未授权时仅显示应用图标和窗口标题。")
+                        .font(.callout)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 8)
+                    Button("打开设置") { permissions.openScreenRecordingSettings() }
+                        .buttonStyle(.bordered)
+                        .fixedSize()
+                }
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+            }
+            rowDivider
+            settingsRow("卡片尺寸") {
+                Picker("卡片尺寸", selection: $preferences.cardSize) {
+                    ForEach(CardSizePreset.allCases) { preset in
+                        Text(preset.displayName).tag(preset)
                     }
-
-                    Spacer()
-
-                    Button("打开设置") {
-                        permissions.openScreenRecordingSettings()
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .frame(width: 190)
+            }
+            rowDivider
+            settingsRow("面板显示位置") {
+                Picker("面板显示位置", selection: $preferences.screenTarget) {
+                    ForEach(SwitcherScreenTarget.allCases) { target in
+                        Text(target.displayName).tag(target)
                     }
                 }
-                .padding(.vertical, 2)
+                .pickerStyle(.menu)
+                .labelsHidden()
+                .frame(width: 190)
             }
-        } header: {
-            Text("系统权限")
         }
     }
 
-    private func permissionIcon(systemName: String, color: Color) -> some View {
-        Image(systemName: systemName)
-            .font(.system(size: 20, weight: .regular))
-            .symbolRenderingMode(.hierarchical)
-            .foregroundStyle(color)
-            .frame(width: 24, height: 24)
-    }
-
-    private var windowBehaviorSection: some View {
-        Section {
-            Toggle("包含所有桌面空间", isOn: $preferences.includeAllSpaces)
-            Toggle("包含最小化的窗口", isOn: $preferences.includeMinimized)
-            Toggle("包含隐藏的窗口", isOn: $preferences.includeHidden)
-            Toggle("包含全屏窗口", isOn: $preferences.includeFullscreen)
-        } header: {
-            Text("窗口列表范围")
-        }
-    }
-
-    private var appearanceSection: some View {
-        Section {
-            Toggle("显示窗口实时缩略图", isOn: $preferences.showThumbnails)
-
-            Picker("卡片尺寸", selection: $preferences.cardSize) {
-                ForEach(CardSizePreset.allCases) { preset in
-                    Text(preset.displayName).tag(preset)
-                }
-            }
-
-            Picker("面板显示位置", selection: $preferences.screenTarget) {
-                ForEach(SwitcherScreenTarget.allCases) { target in
-                    Text(target.displayName).tag(target)
-                }
-            }
-        } header: {
-            Text("外观与显示")
-        }
-    }
-
-    private var systemSection: some View {
-        Section {
-            Toggle("登录时自动启动", isOn: Binding(
+    private var systemCard: some View {
+        settingsCard {
+            toggleRow("登录 macOS 时自动在后台启动", isOn: Binding(
                 get: { launchAtLogin },
-                set: { newValue in
-                    setLaunchAtLogin(newValue)
-                }
+                set: { setLaunchAtLogin($0) }
             ))
-
             if let loginItemError {
+                rowDivider
                 Text(loginItemError)
-                    .font(.caption)
+                    .font(.callout)
                     .foregroundStyle(.red)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
             }
-
-            HStack {
-                Text("当前版本")
-                Spacer()
+            rowDivider
+            settingsRow("当前版本") {
                 Text(AppVersion.display)
                     .foregroundStyle(.secondary)
                     .monospacedDigit()
             }
-
-            HStack {
-                Text("应用控制")
-                Spacer()
-                Button("重启应用") {
-                    onRelaunch?()
-                }
-                Button("退出 Mac AltTab", role: .destructive) {
-                    onQuit?()
-                }
-            }
-        } header: {
-            Text("系统集成")
         }
+    }
+
+    private var footer: some View {
+        HStack(spacing: 12) {
+            Button("退出应用", role: .destructive) { onQuit?() }
+            Button("重启应用") { onRelaunch?() }
+            Spacer()
+            if let onHide {
+                Button("转入后台运行", action: onHide)
+                    .buttonStyle(.borderedProminent)
+            }
+        }
+        .buttonStyle(.bordered)
+        .controlSize(.regular)
+        .padding(.horizontal, 20)
+        .padding(.vertical, 12)
+        .background(.bar)
+        .fixedSize(horizontal: false, vertical: true)
     }
 
     private func setLaunchAtLogin(_ enabled: Bool) {
@@ -253,5 +271,35 @@ public struct PreferencesView: View {
             loginItemError = "设置开机自启失败（请以打包后的 .app 运行）：\(error.localizedDescription)"
             launchAtLogin = SMAppService.mainApp.status == .enabled
         }
+    }
+}
+
+private extension PreferencesView {
+    var rowDivider: some View { Divider().padding(.leading, 14) }
+
+    func settingsCard<Content: View>(@ViewBuilder content: () -> Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 11, style: .continuous)
+        return VStack(spacing: 0, content: content)
+            .background(Color(nsColor: .controlBackgroundColor), in: shape)
+            .overlay(shape.strokeBorder(Color(nsColor: .separatorColor).opacity(0.45), lineWidth: 1))
+    }
+
+    func settingsRow<Control: View>(_ title: String, @ViewBuilder control: () -> Control) -> some View {
+        HStack(spacing: 12) {
+            Text(title)
+            Spacer(minLength: 8)
+            control()
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+    }
+
+    func toggleRow(_ title: String, isOn: Binding<Bool>) -> some View {
+        Toggle(isOn: isOn) {
+            Text(title).frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .toggleStyle(.switch)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
     }
 }
