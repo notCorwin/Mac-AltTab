@@ -7,7 +7,6 @@ public final class PreferencesWindowController: NSObject, NSWindowDelegate {
     private(set) lazy var window = makeWindow()
     private let preferences: AppPreferences
     private let permissions: PermissionManager
-    public var onRelaunch: (() -> Void)?
     public var onQuit: (() -> Void)?
 
     public init(preferences: AppPreferences, permissions: PermissionManager) {
@@ -43,7 +42,6 @@ public final class PreferencesWindowController: NSObject, NSWindowDelegate {
             preferences: preferences,
             permissions: permissions,
             onHide: { [weak self] in self?.window.performClose(nil) },
-            onRelaunch: { [weak self] in self?.onRelaunch?() },
             onQuit: { [weak self] in self?.onQuit?() }
         )
         let hosting = NSHostingController(rootView: content)
@@ -90,7 +88,6 @@ public struct PreferencesView: View {
     @ObservedObject var preferences: AppPreferences
     @ObservedObject var permissions: PermissionManager
     private let onHide: (() -> Void)?
-    private let onRelaunch: (() -> Void)?
     private let onQuit: (() -> Void)?
     var maxContentHeight: CGFloat?
     @State private var launchAtLogin: Bool = SMAppService.mainApp.status == .enabled
@@ -100,13 +97,11 @@ public struct PreferencesView: View {
         preferences: AppPreferences,
         permissions: PermissionManager,
         onHide: (() -> Void)? = nil,
-        onRelaunch: (() -> Void)? = nil,
         onQuit: (() -> Void)? = nil
     ) {
         self.preferences = preferences
         self.permissions = permissions
         self.onHide = onHide
-        self.onRelaunch = onRelaunch
         self.onQuit = onQuit
     }
 
@@ -262,7 +257,6 @@ public struct PreferencesView: View {
     private var footer: some View {
         HStack(spacing: 12) {
             Button("退出应用", role: .destructive) { onQuit?() }
-            Button("重启应用") { onRelaunch?() }
             Spacer()
             if let onHide {
                 Button("转入后台运行", action: onHide)

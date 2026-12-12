@@ -150,16 +150,6 @@ public final class AppCoordinator {
         }
     }
 
-    public func relaunch() {
-        let bundlePath = Bundle.main.bundlePath
-        stop()
-        let task = Process()
-        task.executableURL = URL(fileURLWithPath: "/bin/sh")
-        task.arguments = ["-c", "sleep 0.3 && open -n \"$1\"", "--", bundlePath]
-        try? task.run()
-        NSApp.terminate(nil)
-    }
-
     private func wireCallbacks() {
         interceptor.onAction = { [weak self] action in
             self?.handleHotkeyAction(action)
@@ -197,9 +187,6 @@ public final class AppCoordinator {
         }
         panelController.onOutsideClick = { [weak self] in
             self?.cancelSession()
-        }
-        preferencesWindow.onRelaunch = { [weak self] in
-            self?.relaunch()
         }
         preferencesWindow.onQuit = { [weak self] in
             self?.stop()
