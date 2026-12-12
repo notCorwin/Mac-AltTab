@@ -133,15 +133,7 @@ public struct PreferencesView: View {
             if !permissions.hasAccessibility {
                 accessibilityNotice
             }
-            settingsCard {
-                toggleRow("包含所有桌面空间", isOn: $preferences.includeAllSpaces)
-                rowDivider
-                toggleRow("包含最小化的窗口", isOn: $preferences.includeMinimized)
-                rowDivider
-                toggleRow("包含隐藏的窗口", isOn: $preferences.includeHidden)
-                rowDivider
-                toggleRow("包含全屏窗口", isOn: $preferences.includeFullscreen)
-            }
+            windowScopeCard
             appearanceCard
             systemCard
         }
@@ -169,6 +161,33 @@ public struct PreferencesView: View {
         .overlay {
             RoundedRectangle(cornerRadius: 10, style: .continuous)
                 .strokeBorder(.orange.opacity(0.28), lineWidth: 1)
+        }
+    }
+
+    private var windowScopeCard: some View {
+        let controlWidth: CGFloat = 280
+        return settingsCard {
+            settingsRow("普通窗口") {
+                Picker("普通窗口", selection: $preferences.includeAllSpaces) {
+                    Text("当前桌面").tag(false)
+                    Text("所有桌面").tag(true)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .frame(width: controlWidth)
+            }
+            rowDivider
+            settingsRow("额外包含") {
+                HStack(spacing: 0) {
+                    Toggle("最小化窗口", isOn: $preferences.includeMinimized)
+                    Spacer(minLength: 12)
+                    Toggle("已隐藏窗口", isOn: $preferences.includeHidden)
+                    Spacer(minLength: 12)
+                    Toggle("全屏窗口", isOn: $preferences.includeFullscreen)
+                }
+                .toggleStyle(.checkbox)
+                .frame(width: controlWidth)
+            }
         }
     }
 
