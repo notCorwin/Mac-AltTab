@@ -1,4 +1,5 @@
 import AppKit
+import AppLifecycle
 import LoginItems
 import ServiceManagement
 import SettingsUI
@@ -20,23 +21,7 @@ public final class PreferencesWindowController: NSObject, NSWindowDelegate {
     public func show() {
         // Temporarily switch from .accessory to .regular while the Settings window is open
         // so macOS Stage Manager (台前调度) recognizes and manages the window normally.
-        let switchedToRegular = NSApp.activationPolicy() != .regular
-        if switchedToRegular {
-            NSApp.setActivationPolicy(.regular)
-        }
-
-        if window.isMiniaturized {
-            window.deminiaturize(nil)
-        }
-        window.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
-
-        if switchedToRegular {
-            DispatchQueue.main.async { [window] in
-                window.makeKeyAndOrderFront(nil)
-                NSRunningApplication.current.activate(options: [.activateAllWindows])
-            }
-        }
+        WindowPresentation.activateAndShow(window, switchToRegular: true, stageManagerReassert: true)
     }
 
     private func makeWindow() -> NSWindow {
@@ -48,14 +33,12 @@ public final class PreferencesWindowController: NSObject, NSWindowDelegate {
         )
         let hosting = NSHostingController(rootView: content)
         let window = NSWindow(contentViewController: hosting)
-        window.styleMask = [.titled, .closable, .miniaturizable, .fullSizeContentView]
-        window.title = "Mac AltTab 设置"
-        window.titlebarSeparatorStyle = .none
-        window.titlebarAppearsTransparent = true
+        WindowPresentation.configureUtilityWindow(
+            window,
+            title: "Mac AltTab 设置",
+            collectionBehavior: [.primary, .managed, .participatesInCycle]
+        )
         window.backgroundColor = .windowBackgroundColor
-        window.isMovableByWindowBackground = true
-        window.collectionBehavior = [.primary, .managed, .participatesInCycle]
-        window.isReleasedWhenClosed = false
         window.delegate = self
 
         // Size before centering. The hosting controller tracks subsequent changes in content height.
@@ -80,9 +63,7 @@ public final class PreferencesWindowController: NSObject, NSWindowDelegate {
 
     public func windowWillClose(_ notification: Notification) {
         // Restore quiet background-only mode once the Settings window is closed.
-        if NSApp.activationPolicy() != .accessory {
-            NSApp.setActivationPolicy(.accessory)
-        }
+        WindowPresentation.setActivationPolicy(.accessory)
     }
 }
 
@@ -228,13 +209,7 @@ public struct PreferencesView: View {
                 set: { setLaunchAtLogin($0) }
             ))
             if let loginItemError {
-                SettingsPanel.divider
-                Text(loginItemError)
-                    .font(.callout)
-                    .foregroundStyle(.red)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 8)
+                SettingsPanel.noticeRow(loginItemError, color: .red)
             }
             SettingsPanel.divider
             SettingsPanel.row("当前版本") {

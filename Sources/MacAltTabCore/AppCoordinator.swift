@@ -1,4 +1,5 @@
 import AppKit
+import AppLifecycle
 import ApplicationServices
 import Combine
 import CoreGraphics
@@ -41,8 +42,8 @@ public final class AppCoordinator {
     private var appIconCache: [pid_t: NSImage] = [:]
     private var pendingIconPIDs = Set<pid_t>()
     private let fallbackAppIcon: NSImage = NSWorkspace.shared.icon(for: .application)
-    private var reopenObserver: NSObjectProtocol?
-    private var responsivenessActivity: NSObjectProtocol?
+    private let notifications = NotificationObserverBag()
+    private let responsivenessActivity = BackgroundActivityToken()
     private var cancellables = Set<AnyCancellable>()
 
     public init(
@@ -67,12 +68,10 @@ public final class AppCoordinator {
 
     public func start() {
         // Prevent macOS App Nap from throttling this background accessory app while allowing idle sleep.
-        if responsivenessActivity == nil {
-            responsivenessActivity = ProcessInfo.processInfo.beginActivity(
-                options: .userInitiatedAllowingIdleSystemSleep,
-                reason: "Low-latency Cmd+Tab window switcher responsiveness"
-            )
-        }
+        responsivenessActivity.begin(
+            options: .userInitiatedAllowingIdleSystemSleep,
+            reason: "Low-latency Cmd+Tab window switcher responsiveness"
+        )
 
         PrivateAPIs.warmUp()
         panelController.warmUp()
@@ -88,10 +87,9 @@ public final class AppCoordinator {
         }
         permissions.startMonitoring()
 
-        reopenObserver = DistributedNotificationCenter.default().addObserver(
-            forName: .macAltTabReopenSettings, object: nil, queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor [weak self] in self?.preferencesWindow.show() }
+        notifications.invalidate()
+        notifications.observe(.macAltTabReopenSettings, on: DistributedNotificationCenter.default()) { [weak self] _ in
+            self?.preferencesWindow.show()
         }
 
         // Warm up initial window snapshot, icons, MRU order, and prestaged HUD layout asynchronously.
@@ -137,17 +135,11 @@ public final class AppCoordinator {
         preReconcileTask?.cancel(); preReconcileTask = nil
         backgroundDiscoveryTask?.cancel(); backgroundDiscoveryTask = nil
         backgroundFreshnessTask?.cancel(); backgroundFreshnessTask = nil
-        if let reopenObserver {
-            DistributedNotificationCenter.default().removeObserver(reopenObserver)
-            self.reopenObserver = nil
-        }
+        notifications.invalidate()
         interceptor.stop()
         observerManager.stop()
         permissions.stopMonitoring()
-        if let activity = responsivenessActivity {
-            ProcessInfo.processInfo.endActivity(activity)
-            responsivenessActivity = nil
-        }
+        responsivenessActivity.end()
     }
 
     private func wireCallbacks() {

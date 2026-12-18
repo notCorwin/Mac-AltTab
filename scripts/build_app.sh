@@ -26,6 +26,7 @@ if [[ -f "$ROOT_DIR/../mono" && -f "$ROOT_DIR/../Shared/Build/swift-app.sh" ]]; 
     TOOLS_DIR="$ROOT_DIR/../Shared/Build"
 fi
 source "$TOOLS_DIR/swift-app.sh"
+source "$TOOLS_DIR/macos-sign.sh"
 
 echo "==> Building $APP_BUNDLE..."
 build_swift_app "$ROOT_DIR" "$BIN_NAME" "$APP_BUNDLE" "$APP_NAME"
@@ -75,21 +76,15 @@ cat > "$CONTENTS_DIR/Info.plist" <<PLIST
 PLIST
 
 echo "==> Code signing..."
-SIGN_IDENTITY="${CODESIGN_IDENTITY:-}"
-if [[ -z "$SIGN_IDENTITY" ]]; then
-    # Prefer a stable local Apple Development / Developer ID certificate so macOS TCC
-    # (Accessibility & Screen Recording) remembers permissions across rebuilds and launches.
-    SIGN_IDENTITY="$(security find-identity -v -p codesigning 2>/dev/null \
-        | awk -F'"' '/Apple Development|Developer ID Application/ { print $2; exit }')"
-fi
-
-if [[ -n "$SIGN_IDENTITY" ]]; then
-    echo "    Using signing identity: $SIGN_IDENTITY"
-    codesign --force --deep --sign "$SIGN_IDENTITY" "$APP_BUNDLE"
+# Prefer a stable local Apple Development / Developer ID certificate so macOS TCC
+# (Accessibility & Screen Recording) remembers permissions across rebuilds and launches.
+SIGN_IDENTITY="$(resolve_codesign_identity "Apple Development:" "Developer ID Application:")"
+if [[ "$SIGN_IDENTITY" != "-" ]]; then
+    echo "    Using signing identity: $(describe_codesign_identity "$SIGN_IDENTITY")"
 else
     echo "    No local signing certificate found; falling back to ad-hoc signature (-)"
-    codesign --force --deep --sign - "$APP_BUNDLE"
 fi
+sign_app_bundle "$APP_BUNDLE" "$SIGN_IDENTITY" --deep
 
 echo "==> Done! App bundle created at:"
 echo "    $APP_BUNDLE"

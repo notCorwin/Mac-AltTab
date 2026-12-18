@@ -68,7 +68,7 @@ public final class WindowFocusController {
             guard isCurrent() else { return }
 
             if let axWin = resolvedAX {
-                AXUIElementSetMessagingTimeout(axWin, 0.08)
+                AXWindow.setMessagingTimeout(0.08, of: axWin)
             }
 
             var slpsSucceeded = focusedViaSLPS
@@ -76,7 +76,7 @@ public final class WindowFocusController {
             // Unminimize first off-main if needed, then focus via SkyLight SLPS
             if window.isMinimized {
                 if let axWin = resolvedAX {
-                    AXUIElementSetAttributeValue(axWin, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
+                    AXWindow.setBool(false, for: kAXMinimizedAttribute, of: axWin)
                 }
                 guard isCurrent() else { return }
                 slpsSucceeded = PrivateAPIs.focusSpecificWindow(pid: window.pid, windowID: window.id)
@@ -86,11 +86,11 @@ public final class WindowFocusController {
 
             // Reinforce with Accessibility main/focused + raise
             if let axWin = resolvedAX {
-                AXUIElementSetAttributeValue(axWin, kAXMainAttribute as CFString, kCFBooleanTrue)
+                AXWindow.setBool(true, for: kAXMainAttribute, of: axWin)
                 guard isCurrent() else { return }
-                AXUIElementSetAttributeValue(axWin, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+                AXWindow.setBool(true, for: kAXFocusedAttribute, of: axWin)
                 guard isCurrent() else { return }
-                AXUIElementPerformAction(axWin, kAXRaiseAction as CFString)
+                AXWindow.performAction(kAXRaiseAction, on: axWin)
             }
 
             // Fallback to NSRunningApplication.activate if SkyLight call did not succeed or app was hidden/minimized
@@ -98,7 +98,7 @@ public final class WindowFocusController {
                 let targetApp = NSRunningApplication(processIdentifier: window.pid)
                 targetApp?.activate(options: [])
                 if let axWin = resolvedAX, isCurrent() {
-                    AXUIElementPerformAction(axWin, kAXRaiseAction as CFString)
+                    AXWindow.performAction(kAXRaiseAction, on: axWin)
                 }
             }
         }
@@ -115,10 +115,10 @@ public final class WindowFocusController {
         }
 
         guard let axWin = axElement ?? Self.lookupAXElement(for: window, selfPID: selfPID) else { return false }
-        AXUIElementSetMessagingTimeout(axWin, 0.08)
+        AXWindow.setMessagingTimeout(0.08, of: axWin)
         guard let closeButton = AXWindow.elementAttribute(kAXCloseButtonAttribute, of: axWin) else { return false }
-        AXUIElementSetMessagingTimeout(closeButton, 0.08)
-        return AXUIElementPerformAction(closeButton, kAXPressAction as CFString) == .success
+        AXWindow.setMessagingTimeout(0.08, of: closeButton)
+        return AXWindow.performAction(kAXPressAction, on: closeButton) == .success
     }
 
     /// Minimizes a specific window.
@@ -131,8 +131,8 @@ public final class WindowFocusController {
         }
 
         guard let axWin = axElement ?? Self.lookupAXElement(for: window, selfPID: selfPID) else { return false }
-        AXUIElementSetMessagingTimeout(axWin, 0.08)
-        return AXUIElementSetAttributeValue(axWin, kAXMinimizedAttribute as CFString, kCFBooleanTrue) == .success
+        AXWindow.setMessagingTimeout(0.08, of: axWin)
+        return AXWindow.setBool(true, for: kAXMinimizedAttribute, of: axWin) == .success
     }
 
     /// Hides the owning application.
@@ -183,7 +183,7 @@ public final class WindowFocusController {
     private nonisolated static func lookupAXElement(for window: WindowInfo, selfPID: pid_t) -> AXUIElement? {
         guard window.pid != selfPID else { return nil }
         let appEl = AXUIElementCreateApplication(window.pid)
-        AXUIElementSetMessagingTimeout(appEl, 0.10)
+        AXWindow.setMessagingTimeout(0.10, of: appEl)
         for axWin in AXWindow.elementArrayAttribute(kAXWindowsAttribute, of: appEl) {
             if PrivateAPIs.windowID(for: axWin) == window.id {
                 return axWin

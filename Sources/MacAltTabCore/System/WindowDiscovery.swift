@@ -176,15 +176,9 @@ public final class WindowDiscovery: @unchecked Sendable {
     public func focusedWindowID(for pid: pid_t) -> CGWindowID? {
         guard pid != selfPID else { return nil }
         let appEl = AXUIElementCreateApplication(pid)
-        AXUIElementSetMessagingTimeout(appEl, 0.06)
-
-        for attr in [kAXFocusedWindowAttribute, kAXMainWindowAttribute] {
-            if let window = AXWindow.elementAttribute(attr, of: appEl),
-               let wid = PrivateAPIs.windowID(for: window) {
-                return wid
-            }
-        }
-        return nil
+        AXWindow.setMessagingTimeout(0.06, of: appEl)
+        guard let window = AXWindow.focusedWindow(of: appEl) else { return nil }
+        return PrivateAPIs.windowID(for: window)
     }
 
     /// Detects whether a window's WindowServer `CGWindowBounds` represents a shrunken 3D-tilted
@@ -251,10 +245,7 @@ public final class WindowDiscovery: @unchecked Sendable {
                 if let spaceMembership, !spaceMembership.belongsToAnySpace(wid) { continue }
             }
 
-            let nsFrame = win.frame
-            let cgFrame = primaryHeight > 0
-                ? CGRect(x: nsFrame.origin.x, y: primaryHeight - nsFrame.maxY, width: nsFrame.width, height: nsFrame.height)
-                : nsFrame
+            let cgFrame = AXWindow.appKitToQuartz(win.frame, primaryScreenHeight: primaryHeight)
 
             snapshots.append(SelfWindowSnapshot(
                 wid: wid,

@@ -10,7 +10,7 @@ build_swift_app() (
         [[ ${#archs[@]} -gt 0 ]] || { echo "BUILD_ARCHS is empty" >&2; exit 2; }
     fi
     for arch in "${archs[@]}"; do
-        args=(--package-path "$root" -c release)
+        args=(--package-path "$root" -c release --product "$product")
         if [[ -n "$arch" ]]; then args+=(--arch "$arch"); fi
         swift build "${args[@]}"
         binary="$(swift build "${args[@]}" --show-bin-path)/$product"

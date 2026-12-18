@@ -1,4 +1,5 @@
 import AppKit
+import AppLifecycle
 import MacAltTabCore
 
 @MainActor
@@ -7,22 +8,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         // Prevent duplicate instances; if already running, bring up the existing instance's Settings window
-        if let bundleID = Bundle.main.bundleIdentifier {
-            let running = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
-            if running.count > 1 {
-                DistributedNotificationCenter.default().postNotificationName(
-                    .macAltTabReopenSettings,
-                    object: nil,
-                    userInfo: nil,
-                    deliverImmediately: true
-                )
-                NSApp.terminate(nil)
-                return
-            }
+        if SingleInstance.notifyExistingInstanceIfRunning(notification: .macAltTabReopenSettings) {
+            NSApp.terminate(nil)
+            return
         }
 
         // Run silently in the background (no Dock or menu bar icon)
-        NSApp.setActivationPolicy(.accessory)
+        WindowPresentation.setActivationPolicy(.accessory)
 
         let coordinator = AppCoordinator()
         self.coordinator = coordinator

@@ -1,4 +1,5 @@
 import AppKit
+import AppLifecycle
 import ApplicationServices
 import Combine
 import CoreGraphics
@@ -67,8 +68,6 @@ public final class PermissionManager: ObservableObject {
 
     /// Opens System Settings directly to Privacy & Security -> Screen Recording.
     public func openScreenRecordingSettings() {
-        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
-            NSWorkspace.shared.open(url)
-        }
+        SystemSettings.open(.screenRecording)
     }
 }

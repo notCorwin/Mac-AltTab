@@ -1,4 +1,5 @@
 import AppKit
+import AppLifecycle
 import ApplicationServices
 import CoreGraphics
 import Foundation
@@ -18,8 +19,7 @@ public final class WindowObserverManager {
 
     private var observers: [pid_t: AXObserver] = [:]
     private var pendingAttachPIDs = Set<pid_t>()
-    private var workspaceTokens: [NSObjectProtocol] = []
-    private var selfWindowTokens: [NSObjectProtocol] = []
+    private let notifications = NotificationObserverBag()
     private var windowServerSubscription: PrivateAPIs.WindowServerNotifySubscription?
     private var windowServerDebounceTask: Task<Void, Never>?
     private var isStarted = false
@@ -40,16 +40,11 @@ public final class WindowObserverManager {
         guard !isStarted else { return }
         isStarted = true
 
-        let wsNC = NSWorkspace.shared.notificationCenter
         func observeWorkspaceApp(_ name: Notification.Name, handler: @escaping @MainActor (pid_t, Bool) -> Void) {
-            workspaceTokens.append(
-                wsNC.addObserver(forName: name, object: nil, queue: .main) { note in
-                    guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
-                    let pid = app.processIdentifier
-                    let isRegular = app.activationPolicy == .regular
-                    Task { @MainActor in handler(pid, isRegular) }
-                }
-            )
+            notifications.observeWorkspace(name) { app in
+                guard let app else { return }
+                handler(app.processIdentifier, app.activationPolicy == .regular)
+            }
         }
 
         observeWorkspaceApp(NSWorkspace.didActivateApplicationNotification) { [weak self] pid, isRegular in
@@ -68,14 +63,12 @@ public final class WindowObserverManager {
             self.onWindowsChanged?()
         }
 
-        for name in [
+        notifications.observeWorkspace([
             NSWorkspace.didHideApplicationNotification,
             NSWorkspace.didUnhideApplicationNotification,
             NSWorkspace.activeSpaceDidChangeNotification
-        ] {
-            workspaceTokens.append(wsNC.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
-                Task { @MainActor [weak self] in self?.onWindowsChanged?() }
-            })
+        ]) { [weak self] _ in
+            self?.onWindowsChanged?()
         }
 
         windowServerSubscription = PrivateAPIs.registerWindowServerNotifications { [weak self] _ in
@@ -83,16 +76,10 @@ public final class WindowObserverManager {
         }
 
         // Observe in-process standard NSWindow lifecycle via NotificationCenter instead of AXObserver.
-        let localNC = NotificationCenter.default
         func observeSelfWindows(_ names: [Notification.Name], handler: @escaping @MainActor (NSWindow) -> Void) {
-            for name in names {
-                selfWindowTokens.append(localNC.addObserver(forName: name, object: nil, queue: .main) { note in
-                    nonisolated(unsafe) let object = note.object
-                    MainActor.assumeIsolated {
-                        guard let win = object as? NSWindow else { return }
-                        handler(win)
-                    }
-                })
+            notifications.observe(names) { note in
+                guard let win = note.object as? NSWindow else { return }
+                handler(win)
             }
         }
 
@@ -129,13 +116,7 @@ public final class WindowObserverManager {
         windowServerDebounceTask?.cancel(); windowServerDebounceTask = nil
         windowServerSubscription?.invalidate(); windowServerSubscription = nil
 
-        let wsNC = NSWorkspace.shared.notificationCenter
-        workspaceTokens.forEach { wsNC.removeObserver($0) }
-        workspaceTokens.removeAll()
-
-        let localNC = NotificationCenter.default
-        selfWindowTokens.forEach { localNC.removeObserver($0) }
-        selfWindowTokens.removeAll()
+        notifications.invalidate()
 
         for pid in Array(observers.keys) { detachObserver(for: pid) }
     }

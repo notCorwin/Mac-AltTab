@@ -46,6 +46,21 @@ public enum SettingsPanel {
         .overlay(shape.strokeBorder(Color.orange.opacity(0.28), lineWidth: 1))
     }
 
+    @ViewBuilder
+    public static func noticeRow(_ text: String, color: Color, icon: String? = nil) -> some View {
+        divider
+        HStack(spacing: 8) {
+            if let icon { Image(systemName: icon).foregroundStyle(color) }
+            Text(text)
+                .foregroundStyle(color)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .font(.callout)
+        .padding(.horizontal, inset)
+        .padding(.vertical, 8)
+    }
+
     public static func footer<Actions: View>(@ViewBuilder actions: () -> Actions) -> some View {
         HStack(spacing: 12, content: actions)
             .padding(.horizontal, 20)

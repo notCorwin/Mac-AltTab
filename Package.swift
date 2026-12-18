@@ -28,6 +28,7 @@ let package = Package(
         .target(
             name: "MacAltTabCore",
             dependencies: [
+                .product(name: "AppLifecycle", package: "MacSupport"),
                 .product(name: "LoginItems", package: "MacSupport"),
                 .product(name: "SettingsUI", package: "MacSupport"),
                 .product(name: "WindowAccess", package: "MacSupport"),
@@ -43,7 +44,10 @@ let package = Package(
         ),
         .executableTarget(
             name: "MacAltTab",
-            dependencies: ["MacAltTabCore"],
+            dependencies: [
+                "MacAltTabCore",
+                .product(name: "AppLifecycle", package: "MacSupport"),
+            ],
             path: "Sources/MacAltTab"
         ),
         .testTarget(
