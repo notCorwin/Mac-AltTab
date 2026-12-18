@@ -3,6 +3,7 @@ import ApplicationServices
 import Combine
 import CoreGraphics
 import Foundation
+import WindowAccess
 
 /// Monitors and requests required macOS permissions:
 /// - Accessibility (required for global Cmd+Tab interception, window enumeration, and raising windows)
@@ -22,7 +23,7 @@ public final class PermissionManager: ObservableObject {
     }
 
     public func refreshStatus() {
-        let ax = AXIsProcessTrusted()
+        let ax = AXWindow.isTrusted()
         let sr = CGPreflightScreenCaptureAccess()
 
         let newlyGrantedAX = !hasAccessibility && ax
@@ -55,18 +56,13 @@ public final class PermissionManager: ObservableObject {
 
     /// Triggers the macOS Accessibility prompt if not yet trusted.
     public func promptAccessibility() {
-        // Avoid referencing the non-Sendable C global kAXTrustedCheckOptionPrompt directly under Swift 6
-        let key = "AXTrustedCheckOptionPrompt" as CFString
-        let options = [key: kCFBooleanTrue as Any] as CFDictionary
-        _ = AXIsProcessTrustedWithOptions(options)
+        _ = AXWindow.isTrusted(prompt: true)
         refreshStatus()
     }
 
     /// Opens System Settings directly to Privacy & Security -> Accessibility.
     public func openAccessibilitySettings() {
-        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
-            NSWorkspace.shared.open(url)
-        }
+        AXWindow.openAccessibilitySettings()
     }
 
     /// Opens System Settings directly to Privacy & Security -> Screen Recording.

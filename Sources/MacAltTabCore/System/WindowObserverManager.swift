@@ -2,6 +2,7 @@ import AppKit
 import ApplicationServices
 import CoreGraphics
 import Foundation
+import WindowAccess
 
 private struct SendableAXElement: @unchecked Sendable { let element: AXUIElement }
 private struct SendableAXObserver: @unchecked Sendable { let observer: AXObserver }
@@ -141,7 +142,7 @@ public final class WindowObserverManager {
 
     /// Re-attaches AXObservers for all currently running regular apps (call after Accessibility is granted).
     public func refreshAllObservers() {
-        guard AXIsProcessTrusted() else { return }
+        guard AXWindow.isTrusted() else { return }
 
         for app in NSWorkspace.shared.runningApplications where app.activationPolicy == .regular {
             let pid = app.processIdentifier
@@ -170,7 +171,7 @@ public final class WindowObserverManager {
             return
         }
         guard isRegular else { return }
-        if observers[pid] == nil, AXIsProcessTrusted() {
+        if observers[pid] == nil, AXWindow.isTrusted() {
             attachObserverAsync(to: pid)
         }
         resolveFocusedWindowOffMain(for: pid, notifyCallbacks: true)
@@ -221,7 +222,7 @@ public final class WindowObserverManager {
     ]
 
     private func attachObserverAsync(to pid: pid_t) {
-        guard isStarted, AXIsProcessTrusted(), pid != selfPID,
+        guard isStarted, AXWindow.isTrusted(), pid != selfPID,
               observers[pid] == nil, !pendingAttachPIDs.contains(pid) else { return }
 
         pendingAttachPIDs.insert(pid)

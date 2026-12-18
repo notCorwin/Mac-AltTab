@@ -2,6 +2,7 @@ import AppKit
 import ApplicationServices
 import CoreGraphics
 import Foundation
+import WindowAccess
 
 public struct DiscoveredWindows: @unchecked Sendable {
     public let windows: [WindowInfo]
@@ -178,10 +179,8 @@ public final class WindowDiscovery: @unchecked Sendable {
         AXUIElementSetMessagingTimeout(appEl, 0.06)
 
         for attr in [kAXFocusedWindowAttribute, kAXMainWindowAttribute] {
-            var ref: CFTypeRef?
-            if AXUIElementCopyAttributeValue(appEl, attr as CFString, &ref) == .success,
-               let ref, CFGetTypeID(ref) == AXUIElementGetTypeID(),
-               let wid = PrivateAPIs.windowID(for: unsafeDowncast(ref, to: AXUIElement.self)) {
+            if let window = AXWindow.elementAttribute(attr, of: appEl),
+               let wid = PrivateAPIs.windowID(for: window) {
                 return wid
             }
         }
@@ -720,7 +719,7 @@ public final class WindowDiscovery: @unchecked Sendable {
     ) -> DiscoveredWindows {
         let appByPID = Dictionary(uniqueKeysWithValues: env.apps.map { ($0.pid, $0) })
         let (cgByID, cgRecordsInOrder, onScreenIDs, stageManagerStripRects) = readCGWindowList(appByPID: appByPID)
-        let hasAX = AXIsProcessTrusted()
+        let hasAX = AXWindow.isTrusted()
         let spaceMembership = PrivateAPIs.supportsSpaceInspection ? PrivateAPIs.spaceWindowMembership() : nil
 
         var axElementsByID: [CGWindowID: AXUIElement] = [:]
@@ -810,12 +809,8 @@ public final class WindowDiscovery: @unchecked Sendable {
         let appEl = AXUIElementCreateApplication(app.pid)
         AXUIElementSetMessagingTimeout(appEl, 0.06)
 
-        var value: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(appEl, kAXWindowsAttribute as CFString, &value) == .success,
-              let axWindows = value as? [AXUIElement] else {
-            return result
-        }
-
+        let axWindows = AXWindow.elementArrayAttribute(kAXWindowsAttribute, of: appEl)
+        guard !axWindows.isEmpty else { return result }
         let attrArray = batchedWindowAttributes as CFArray
         for axWin in axWindows {
             guard let wid = PrivateAPIs.windowID(for: axWin) else { continue }
@@ -915,45 +910,21 @@ public final class WindowDiscovery: @unchecked Sendable {
                 isMinimized: (values[3] as? NSNumber)?.boolValue ?? false,
                 isFullscreen: (values[4] as? NSNumber)?.boolValue ?? false,
                 frame: CGRect(
-                    origin: decodeAXPoint(values[5] as AnyObject),
-                    size: decodeAXSize(values[6] as AnyObject)
+                    origin: AXWindow.point(from: values[5] as AnyObject) ?? .zero,
+                    size: AXWindow.size(from: values[6] as AnyObject) ?? .zero
                 )
             )
         }
 
-        let origin = (copyAXAttribute(element, kAXPositionAttribute) as AnyObject?).map(decodeAXPoint) ?? .zero
-        let size = (copyAXAttribute(element, kAXSizeAttribute) as AnyObject?).map(decodeAXSize) ?? .zero
+        let origin = AXWindow.position(of: element) ?? .zero
+        let size = AXWindow.size(of: element) ?? .zero
         return BatchedWindowAttributes(
-            role: copyAXAttribute(element, kAXRoleAttribute),
-            subrole: copyAXAttribute(element, kAXSubroleAttribute),
-            title: copyAXAttribute(element, kAXTitleAttribute) ?? "",
-            isMinimized: (copyAXAttribute(element, kAXMinimizedAttribute) as NSNumber?)?.boolValue ?? false,
-            isFullscreen: (copyAXAttribute(element, "AXFullScreen") as NSNumber?)?.boolValue ?? false,
+            role: AXWindow.stringAttribute(kAXRoleAttribute, of: element),
+            subrole: AXWindow.stringAttribute(kAXSubroleAttribute, of: element),
+            title: AXWindow.stringAttribute(kAXTitleAttribute, of: element) ?? "",
+            isMinimized: AXWindow.boolAttribute(kAXMinimizedAttribute, of: element) ?? false,
+            isFullscreen: AXWindow.boolAttribute("AXFullScreen", of: element) ?? false,
             frame: CGRect(origin: origin, size: size)
         )
-    }
-
-    private static func copyAXAttribute<T>(_ element: AXUIElement, _ attribute: String) -> T? {
-        var value: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(element, attribute as CFString, &value) == .success else { return nil }
-        return value as? T
-    }
-
-    private static func decodeAXPoint(_ obj: AnyObject) -> CGPoint {
-        var pt = CGPoint.zero
-        if CFGetTypeID(obj) == AXValueGetTypeID() {
-            let axVal = unsafeDowncast(obj, to: AXValue.self)
-            if AXValueGetType(axVal) == .cgPoint { AXValueGetValue(axVal, .cgPoint, &pt) }
-        }
-        return pt
-    }
-
-    private static func decodeAXSize(_ obj: AnyObject) -> CGSize {
-        var sz = CGSize.zero
-        if CFGetTypeID(obj) == AXValueGetTypeID() {
-            let axVal = unsafeDowncast(obj, to: AXValue.self)
-            if AXValueGetType(axVal) == .cgSize { AXValueGetValue(axVal, .cgSize, &sz) }
-        }
-        return sz
     }
 }

@@ -1,5 +1,10 @@
 // swift-tools-version: 6.0
+import Foundation
 import PackageDescription
+
+let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().path
+let supportPath = FileManager.default.fileExists(atPath: "\(root)/../Shared/MacSupport/Package.swift")
+    ? "../Shared/MacSupport" : "Vendor/MacSupport"
 
 let package = Package(
     name: "MacAltTab",
@@ -16,9 +21,15 @@ let package = Package(
             targets: ["MacAltTab"]
         )
     ],
+    dependencies: [.package(path: supportPath)],
     targets: [
         .target(
             name: "MacAltTabCore",
+            dependencies: [
+                .product(name: "LoginItems", package: "MacSupport"),
+                .product(name: "SettingsUI", package: "MacSupport"),
+                .product(name: "WindowAccess", package: "MacSupport"),
+            ],
             path: "Sources/MacAltTabCore",
             linkerSettings: [
                 .linkedFramework("AppKit"),

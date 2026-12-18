@@ -1,5 +1,7 @@
 import AppKit
+import LoginItems
 import ServiceManagement
+import SettingsUI
 import SwiftUI
 
 @MainActor
@@ -114,7 +116,7 @@ public struct PreferencesView: View {
             Divider()
             footer
         }
-        .frame(width: 540)
+        .frame(width: SettingsPanel.width)
         .frame(maxHeight: maxContentHeight)
         .fixedSize(horizontal: false, vertical: true)
         .onAppear {
@@ -139,30 +141,19 @@ public struct PreferencesView: View {
     }
 
     private var accessibilityNotice: some View {
-        HStack(spacing: 10) {
-            Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
-            Text("需要辅助功能权限才能用 ⌘Tab 切换窗口。")
-                .font(.callout)
-            Spacer()
+        SettingsPanel.warning("需要辅助功能权限才能用 ⌘Tab 切换窗口。") {
             Button("前往授权") {
                 permissions.promptAccessibility()
                 permissions.openAccessibilitySettings()
             }
             .buttonStyle(.borderedProminent)
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
-        .background(.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .strokeBorder(.orange.opacity(0.28), lineWidth: 1)
-        }
     }
 
     private var windowScopeCard: some View {
         let controlWidth: CGFloat = 280
-        return settingsCard {
-            settingsRow("普通窗口") {
+        return SettingsPanel.section {
+            SettingsPanel.row("普通窗口") {
                 Picker("普通窗口", selection: $preferences.includeAllSpaces) {
                     Text("当前桌面").tag(false)
                     Text("所有桌面").tag(true)
@@ -171,8 +162,8 @@ public struct PreferencesView: View {
                 .labelsHidden()
                 .frame(width: controlWidth)
             }
-            rowDivider
-            settingsRow("额外包含") {
+            SettingsPanel.divider
+            SettingsPanel.row("额外包含") {
                 HStack(spacing: 0) {
                     Toggle("最小化的窗口", isOn: $preferences.includeMinimized)
                     Spacer(minLength: 12)
@@ -187,10 +178,10 @@ public struct PreferencesView: View {
     }
 
     private var appearanceCard: some View {
-        settingsCard {
-            toggleRow("显示窗口实时缩略图", isOn: $preferences.showThumbnails)
+        SettingsPanel.section {
+            SettingsPanel.toggle("显示窗口实时缩略图", isOn: $preferences.showThumbnails)
             if !permissions.hasScreenRecording {
-                rowDivider
+                SettingsPanel.divider
                 HStack(spacing: 10) {
                     Image(systemName: "rectangle.dashed.badge.record")
                     Text("如需显示缩略图，请允许录屏并重启应用。\n未授权时仅显示应用图标和窗口标题。")
@@ -205,8 +196,8 @@ public struct PreferencesView: View {
                 .padding(.horizontal, 14)
                 .padding(.vertical, 10)
             }
-            rowDivider
-            settingsRow("卡片尺寸") {
+            SettingsPanel.divider
+            SettingsPanel.row("卡片尺寸") {
                 Picker("卡片尺寸", selection: $preferences.cardSize) {
                     ForEach(CardSizePreset.allCases) { preset in
                         Text(preset.displayName).tag(preset)
@@ -216,8 +207,8 @@ public struct PreferencesView: View {
                 .labelsHidden()
                 .frame(width: 190)
             }
-            rowDivider
-            settingsRow("面板显示位置") {
+            SettingsPanel.divider
+            SettingsPanel.row("面板显示位置") {
                 Picker("面板显示位置", selection: $preferences.screenTarget) {
                     ForEach(SwitcherScreenTarget.allCases) { target in
                         Text(target.displayName).tag(target)
@@ -231,13 +222,13 @@ public struct PreferencesView: View {
     }
 
     private var systemCard: some View {
-        settingsCard {
-            toggleRow("登录 macOS 时自动在后台启动", isOn: Binding(
+        SettingsPanel.section {
+            SettingsPanel.toggle("登录 macOS 时自动在后台启动", isOn: Binding(
                 get: { launchAtLogin },
                 set: { setLaunchAtLogin($0) }
             ))
             if let loginItemError {
-                rowDivider
+                SettingsPanel.divider
                 Text(loginItemError)
                     .font(.callout)
                     .foregroundStyle(.red)
@@ -245,8 +236,8 @@ public struct PreferencesView: View {
                     .padding(.horizontal, 14)
                     .padding(.vertical, 8)
             }
-            rowDivider
-            settingsRow("当前版本") {
+            SettingsPanel.divider
+            SettingsPanel.row("当前版本") {
                 Text(AppVersion.display)
                     .foregroundStyle(.secondary)
                     .monospacedDigit()
@@ -255,7 +246,7 @@ public struct PreferencesView: View {
     }
 
     private var footer: some View {
-        HStack(spacing: 12) {
+        SettingsPanel.footer {
             Button("退出应用", role: .destructive) { onQuit?() }
             Spacer()
             if let onHide {
@@ -265,54 +256,17 @@ public struct PreferencesView: View {
         }
         .buttonStyle(.bordered)
         .controlSize(.regular)
-        .padding(.horizontal, 20)
-        .padding(.vertical, 12)
-        .background(.bar)
         .fixedSize(horizontal: false, vertical: true)
     }
 
     private func setLaunchAtLogin(_ enabled: Bool) {
         loginItemError = nil
         do {
-            if enabled {
-                try SMAppService.mainApp.register()
-            } else {
-                try SMAppService.mainApp.unregister()
-            }
-            launchAtLogin = SMAppService.mainApp.status == .enabled
+            let status = try SMAppService.mainApp.setLoginItemEnabled(enabled, retryPending: true)
+            launchAtLogin = status == .enabled
         } catch {
             loginItemError = "设置开机自启失败（请以打包后的 .app 运行）：\(error.localizedDescription)"
             launchAtLogin = SMAppService.mainApp.status == .enabled
         }
-    }
-}
-
-private extension PreferencesView {
-    var rowDivider: some View { Divider().padding(.leading, 14) }
-
-    func settingsCard<Content: View>(@ViewBuilder content: () -> Content) -> some View {
-        let shape = RoundedRectangle(cornerRadius: 11, style: .continuous)
-        return VStack(spacing: 0, content: content)
-            .background(Color(nsColor: .controlBackgroundColor), in: shape)
-            .overlay(shape.strokeBorder(Color(nsColor: .separatorColor).opacity(0.45), lineWidth: 1))
-    }
-
-    func settingsRow<Control: View>(_ title: String, @ViewBuilder control: () -> Control) -> some View {
-        HStack(spacing: 12) {
-            Text(title)
-            Spacer(minLength: 8)
-            control()
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
-    }
-
-    func toggleRow(_ title: String, isOn: Binding<Bool>) -> some View {
-        Toggle(isOn: isOn) {
-            Text(title).frame(maxWidth: .infinity, alignment: .leading)
-        }
-        .toggleStyle(.switch)
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
     }
 }

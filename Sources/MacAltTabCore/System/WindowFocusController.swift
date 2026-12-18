@@ -3,6 +3,7 @@ import ApplicationServices
 import CoreGraphics
 import Foundation
 import os
+import WindowAccess
 
 private struct SendableAXWindow: @unchecked Sendable {
     let element: AXUIElement
@@ -115,13 +116,7 @@ public final class WindowFocusController {
 
         guard let axWin = axElement ?? Self.lookupAXElement(for: window, selfPID: selfPID) else { return false }
         AXUIElementSetMessagingTimeout(axWin, 0.08)
-        var closeButtonRef: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(axWin, kAXCloseButtonAttribute as CFString, &closeButtonRef) == .success,
-              let closeButtonRef,
-              CFGetTypeID(closeButtonRef) == AXUIElementGetTypeID() else {
-            return false
-        }
-        let closeButton = unsafeDowncast(closeButtonRef, to: AXUIElement.self)
+        guard let closeButton = AXWindow.elementAttribute(kAXCloseButtonAttribute, of: axWin) else { return false }
         AXUIElementSetMessagingTimeout(closeButton, 0.08)
         return AXUIElementPerformAction(closeButton, kAXPressAction as CFString) == .success
     }
@@ -189,13 +184,9 @@ public final class WindowFocusController {
         guard window.pid != selfPID else { return nil }
         let appEl = AXUIElementCreateApplication(window.pid)
         AXUIElementSetMessagingTimeout(appEl, 0.10)
-        var value: CFTypeRef?
-        if AXUIElementCopyAttributeValue(appEl, kAXWindowsAttribute as CFString, &value) == .success,
-           let axWindows = value as? [AXUIElement] {
-            for axWin in axWindows {
-                if PrivateAPIs.windowID(for: axWin) == window.id {
-                    return axWin
-                }
+        for axWin in AXWindow.elementArrayAttribute(kAXWindowsAttribute, of: appEl) {
+            if PrivateAPIs.windowID(for: axWin) == window.id {
+                return axWin
             }
         }
 

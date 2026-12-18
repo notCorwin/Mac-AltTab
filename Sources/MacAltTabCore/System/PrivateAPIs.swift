@@ -4,12 +4,12 @@ import CoreGraphics
 import Darwin
 import Foundation
 import os
+import WindowAccess
 
 /// Safe dynamic wrappers around macOS private/semi-private WindowServer & Accessibility functions
 /// used to map AXUIElement <-> CGWindowID, batch-query Spaces, capture window surfaces,
 /// subscribe to WindowServer notifications, and focus individual windows cleanly across Spaces.
 public enum PrivateAPIs {
-    private typealias AXUIElementGetWindowFn = @convention(c) (AXUIElement, UnsafeMutablePointer<CGWindowID>) -> AXError
     private typealias AXUIElementCreateWithRemoteTokenFn = @convention(c) (CFData) -> Unmanaged<AXUIElement>?
     private typealias GetProcessForPIDFn = @convention(c) (pid_t, UnsafeMutablePointer<ProcessSerialNumber>) -> OSStatus
     private typealias SLPSSetFrontProcessWithOptionsFn = @convention(c) (UnsafeMutablePointer<ProcessSerialNumber>, CGWindowID, UInt32) -> CGError
@@ -39,7 +39,6 @@ public enum PrivateAPIs {
         return nil
     }
 
-    private static let _axGetWindow: AXUIElementGetWindowFn? = loadSymbol(appServicesHandle, fallbackGlobal: true, "_AXUIElementGetWindow")
     private static let _axCreateWithRemoteToken: AXUIElementCreateWithRemoteTokenFn? = loadSymbol(appServicesHandle, fallbackGlobal: true, "_AXUIElementCreateWithRemoteToken")
     private static let _getProcessForPID: GetProcessForPIDFn? = loadSymbol(appServicesHandle, fallbackGlobal: true, "GetProcessForPID")
     private static let _slpsSetFrontProcessWithOptions: SLPSSetFrontProcessWithOptionsFn? = loadSymbol(skyLightHandle, "_SLPSSetFrontProcessWithOptions")
@@ -134,7 +133,7 @@ public enum PrivateAPIs {
     /// Eagerly resolves dynamic handles and symbols off the hotkey critical path.
     public static func warmUp() {
         _ = (
-            _axGetWindow, _axCreateWithRemoteToken, _getProcessForPID,
+            AXWindow.supportsWindowID, _axCreateWithRemoteToken, _getProcessForPID,
             _slpsSetFrontProcessWithOptions, _slpsPostEventRecordTo,
             _cgsMainConnectionID, _cgsCopySpacesForWindows, _cgsCopyManagedDisplaySpaces,
             _slsCopyWindowsWithOptionsAndTags, _cgsHWCaptureWindowList, _cgWindowListCreateImage,
@@ -177,7 +176,7 @@ public enum PrivateAPIs {
     }
 
     public static var supportsRemoteAXToken: Bool {
-        _axCreateWithRemoteToken != nil && _axGetWindow != nil
+        _axCreateWithRemoteToken != nil && AXWindow.supportsWindowID
     }
 
     private static func classifyCapturedImage(_ img: CGImage, expectedSize: CGSize?) -> FastCaptureResult {
@@ -341,9 +340,7 @@ public enum PrivateAPIs {
 
     /// Resolves the CGWindowID backing an AXUIElement window.
     public static func windowID(for element: AXUIElement) -> CGWindowID? {
-        guard let fn = _axGetWindow else { return nil }
-        var wid: CGWindowID = kCGNullWindowID
-        return (fn(element, &wid) == .success && wid != kCGNullWindowID) ? wid : nil
+        AXWindow.windowID(of: element)
     }
 
     /// Bounded fallback to locate an off-Space window's `AXUIElement` via `_AXUIElementCreateWithRemoteToken`
@@ -356,7 +353,7 @@ public enum PrivateAPIs {
     ) -> AXUIElement? {
         guard pid > 0, windowID != kCGNullWindowID,
               let createToken = _axCreateWithRemoteToken,
-              let getWindow = _axGetWindow else {
+              AXWindow.supportsWindowID else {
             return nil
         }
 
@@ -372,8 +369,7 @@ public enum PrivateAPIs {
             token.withUnsafeMutableBytes { $0.storeBytes(of: elementID, toByteOffset: 12, as: UInt64.self) }
             guard let el = createToken(token as CFData)?.takeRetainedValue() else { continue }
             AXUIElementSetMessagingTimeout(el, timeoutSeconds)
-            var resolvedWID: CGWindowID = kCGNullWindowID
-            if getWindow(el, &resolvedWID) == .success, resolvedWID == windowID {
+            if AXWindow.windowID(of: el) == windowID {
                 return el
             }
         }
